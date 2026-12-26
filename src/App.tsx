@@ -219,11 +219,11 @@ export default function App() {
     } catch {}
   };
 
-  const fetchAccountBatches = React.useCallback(async (activeSession?: UserSession | null, isRetry = false) => {
+  const fetchAccountBatches = React.useCallback(async (activeSession?: UserSession | null, isRetry = false): Promise<{ ok: boolean; error?: string }> => {
     if (!activeSession?.sessionId) {
       setBatches([]);
       setLoadingBatches(false);
-      return;
+      return { ok: false, error: 'Not signed in.' };
     }
 
     setLoadingBatches(true);
@@ -240,36 +240,36 @@ export default function App() {
         if (!isRetry) {
           const refreshed = await trySilentSessionRefresh(data?.error || data?.msg);
           if (refreshed) {
-            await fetchAccountBatches(refreshed, true);
-            return;
+            return await fetchAccountBatches(refreshed, true);
           }
         }
-        return;
+        return { ok: false, error: data?.error || data?.msg || 'Session expired. Please sign in again.' };
       }
 
       if (res.status === 503) {
+        const errMsg =
+          data?.error ||
+          'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.';
         const cached = loadCachedCatalog();
         if (cached.length > 0) {
           setBatches(cached);
           setBatchesError(null);
-        } else {
-          setBatchesError(
-            data?.error ||
-              'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
-          );
+          return { ok: true };
         }
-        return;
+        setBatchesError(errMsg);
+        return { ok: false, error: errMsg };
       }
 
       if (!res.ok) {
+        const errMsg = data?.error || `Failed to load your batches (${res.status}).`;
         const cached = loadCachedCatalog();
         if (cached.length > 0) {
           setBatches(cached);
           setBatchesError(null);
-        } else {
-          setBatchesError(data?.error || `Failed to load your batches (${res.status}).`);
+          return { ok: true };
         }
-        return;
+        setBatchesError(errMsg);
+        return { ok: false, error: errMsg };
       }
 
       const list: Batch[] = Array.isArray(data?.new) ? data.new : [];
@@ -278,15 +278,18 @@ export default function App() {
       if (merged.length > 0) {
         persistCatalogCache(merged);
       }
+      return { ok: true };
     } catch (err: unknown) {
       const e = err as Error;
+      const errMsg = e.message || 'Network error while fetching batches.';
       const cached = loadCachedCatalog();
       if (cached.length > 0) {
         setBatches(cached);
         setBatchesError(null);
-      } else {
-        setBatchesError(e.message || 'Network error while fetching batches.');
+        return { ok: true };
       }
+      setBatchesError(errMsg);
+      return { ok: false, error: errMsg };
     } finally {
       setLoadingBatches(false);
     }
@@ -476,9 +479,9 @@ export default function App() {
 
   const handleSyncNow = async () => {
     if (!session) return;
-    await fetchAccountBatches(session);
-    if (batchesError) {
-      throw new Error(batchesError);
+    const result = await fetchAccountBatches(session);
+    if (!result.ok) {
+      throw new Error(result.error || 'Could not refresh batches right now.');
     }
   };
 

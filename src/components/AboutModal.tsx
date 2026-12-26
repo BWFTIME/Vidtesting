@@ -39,7 +39,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({ isOpen, onClose }) => {
           <div className="bg-white/5 rounded-2xl p-4 border border-white/5 space-y-2.5">
             <div className="flex items-start gap-2.5">
               <CheckCircle className="w-4 h-4 text-blue-400 mt-0.5 flex-shrink-0" />
-              <span><strong>No Login Required:</strong> Browse, study, and download notes directly without creating any accounts.</span>
+              <span><strong>Vidyagram Account Sync:</strong> Sign in once to access your enrolled batches, lectures, and test series across sessions.</span>
             </div>
             <div className="flex items-start gap-2.5">
               <Smartphone className="w-4 h-4 text-blue-400 mt-0.5 flex-shrink-0" />

@@ -118,6 +118,21 @@ function isCloudflareBlockHtml(status: number, contentType: string, bodySnippet:
   return /cloudflare|attention required|cf-error|just a moment|checking your browser/i.test(bodySnippet);
 }
 
+function getCloudflareBlockMessage(res: globalThis.Response, action = 'this request'): string {
+  const rayId = String(res.headers.get('cf-ray') || '').trim();
+  const rayNote = rayId ? ` (Ray ID: ${rayId})` : '';
+  return `Vidyagram's Cloudflare firewall blocked ${action} from this server IP (HTTP ${res.status})${rayNote}. Run the app from a local/non-blocked network or configure VIDYAGRAM_API_BASE to an authorized endpoint.`;
+}
+
+function parseJsonText<T>(rawText: string): T | null {
+  if (!rawText) return null;
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    return null;
+  }
+}
+
 function stripHeaderCaseInsensitive(headers: HeadersInit | undefined, namesToStrip: string[]): Record<string, string> {
   const out: Record<string, string> = {};
   const stripSet = new Set(namesToStrip.map((n) => n.toLowerCase()));
@@ -1224,16 +1239,15 @@ async function fetchWith503Retry(
       });
     }
 
-    // If a WAF/Cloudflare HTML 403 occurs, retry once stripping User-Agent and then Origin/Referer
-    if (res.status === 403 && cfFallbackAttempted < 2 && isCloudflareBlockHtml(res.status, ct, rawSnippet)) {
+    // If a WAF/Cloudflare HTML 403 occurs, retry once stripping User-Agent; fail fast if still IP-blocked
+    if (res.status === 403 && cfFallbackAttempted < 1 && isCloudflareBlockHtml(res.status, ct, rawSnippet)) {
       try {
         await res.body?.cancel();
       } catch {}
       cfFallbackAttempted += 1;
-      const stripList = cfFallbackAttempted === 1 ? ['user-agent'] : ['user-agent', 'origin', 'referer'];
       activeInit = {
         ...activeInit,
-        headers: stripHeaderCaseInsensitive(activeInit.headers, stripList)
+        headers: stripHeaderCaseInsensitive(activeInit.headers, ['user-agent'])
       };
       attempt -= 1;
       continue;
@@ -1433,7 +1447,8 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       if (isCloudflareBlockHtml(upstream.status, ct, rawText)) {
         return res.status(502).json({
           success: false,
-          msg: 'Vidyagram firewall temporarily blocked this login request (403). Please try again in a moment.'
+          cloudflareBlocked: true,
+          msg: getCloudflareBlockMessage(upstream, 'this login request')
         });
       }
       return res.status(502).json({ success: false, msg: `Unexpected response (${upstream.status}).` });
@@ -1495,7 +1510,11 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
       }
     })();
     if (!json && isCloudflareBlockHtml(upstream.status, upstream.headers.get('content-type') || '', rawText)) {
-      return res.status(502).json({ success: false, msg: 'Vidyagram firewall temporarily blocked OTP verification (403). Please try again.' });
+      return res.status(502).json({
+        success: false,
+        cloudflareBlocked: true,
+        msg: getCloudflareBlockMessage(upstream, 'OTP verification')
+      });
     }
     if (!upstream.ok || !json?.data) return res.status(401).json({ success: false, msg: json?.msg || 'Wrong OTP.' });
 
@@ -1634,7 +1653,8 @@ app.get('/api/batches', async (req: Request, res: Response) => {
       return res.status(503).json({ error: 'Vidyagram server returned 503.' });
     }
 
-    let json = await upstream.json().catch(() => null);
+    const rawText = await upstream.text().catch(() => '');
+    let json: unknown = parseJsonText<unknown>(rawText);
     if (isUpstreamUnauthorized(upstream.status, json as { state?: unknown; msg?: string; message?: string } | null)) {
       const relogState = await reloginSessionWithStoredCreds(session);
       if (relogState !== 'ok') {
@@ -1655,6 +1675,10 @@ app.get('/api/batches', async (req: Request, res: Response) => {
 
     if (!upstream.ok || !json) {
       if (permanentFallback.length > 0) return res.json({ new: permanentFallback, total: permanentFallback.length, stale: true });
+      const ct = upstream.headers.get('content-type') || '';
+      if (!json && isCloudflareBlockHtml(upstream.status, ct, rawText)) {
+        return res.status(502).json({ error: getCloudflareBlockMessage(upstream, 'loading your batches') });
+      }
       return res.status(502).json({ error: `Vidyagram returned status ${upstream.status}` });
     }
 
@@ -2052,7 +2076,7 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
 
     if (upstream.status === 503) return res.status(503).json({ status: 503, error: 'Vidyagram server returned 503.' });
 
-    let json = (await upstream.json().catch(() => null)) as {
+    type FolderJson = {
       state?: number;
       msg?: string;
       message?: string;
@@ -2062,7 +2086,15 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
         classes?: VidyagramClassObj[];
         pdfs?: Array<{ id?: string; _id?: string; pdfId?: string; course?: string; title?: string; fileName?: string; name?: string; teacherName?: string; createdAt?: string; updatedAt?: string; asset?: { sizeBytes?: number } }>;
       };
-    } | null;
+    };
+    const rawText = await upstream.text().catch(() => '');
+    let json = parseJsonText<FolderJson>(rawText);
+
+    if (!json && isCloudflareBlockHtml(upstream.status, upstream.headers.get('content-type') || '', rawText)) {
+      const mappedVideos = parentId === '-1' ? listBatchMediaItems(courseId) : [];
+      if (mappedVideos.length > 0) return res.json({ status: 200, message: 'Success', data: mappedVideos, path: [] });
+      return res.status(502).json({ status: 502, error: getCloudflareBlockMessage(upstream, 'loading course contents') });
+    }
 
     if (isUpstreamUnauthorized(upstream.status, json)) {
       const relogState = await reloginSessionWithStoredCreds(session);
@@ -3283,7 +3315,12 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
     let upstream = await fetchVidyagramWith401Retry(session, `${VIDYAGRAM_API_BASE}/classes/${encodeURIComponent(videoId)}/playback`, (headers) => ({ headers }), { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/playback', logTextBody: false });
     if (upstream.status === 503) return res.status(503).json({ success: false, error: 'Vidyagram lecture server returned 503.' });
 
-    let j = (await upstream.json().catch(() => null)) as { state?: number; msg?: string; message?: string; url?: string; data?: { url?: string; expiresAt?: string; title?: string } } | null;
+    type PlaybackJson = { state?: number; msg?: string; message?: string; url?: string; data?: { url?: string; expiresAt?: string; title?: string } };
+    const rawPlaybackText = await upstream.text().catch(() => '');
+    let j = parseJsonText<PlaybackJson>(rawPlaybackText);
+    if (!j && !resolvedDirectUrl && isCloudflareBlockHtml(upstream.status, upstream.headers.get('content-type') || '', rawPlaybackText)) {
+      return res.status(502).json({ success: false, error: getCloudflareBlockMessage(upstream, 'loading this video') });
+    }
     if (isUpstreamUnauthorized(upstream.status, j)) {
       const relogState = await reloginSessionWithStoredCreds(session);
       if (relogState === 'ok') {
@@ -3360,7 +3397,12 @@ app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
     if (rawUrl.startsWith(VIDYAGRAM_API_BASE) && rawUrl.endsWith('/access')) {
       let upstream = await fetchVidyagramWith401Retry(session, rawUrl, (headers) => ({ headers }), { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/pdf_access', logTextBody: false });
       if (upstream.status === 503) return res.status(503).json({ error: 'Vidyagram PDF server returned 503.' });
-      let j = (await upstream.json().catch(() => null)) as { state?: number; msg?: string; message?: string; data?: { url?: string; fileName?: string } } | null;
+      type PdfAccessJson = { state?: number; msg?: string; message?: string; data?: { url?: string; fileName?: string } };
+      const rawPdfText = await upstream.text().catch(() => '');
+      let j = parseJsonText<PdfAccessJson>(rawPdfText);
+      if (!j && isCloudflareBlockHtml(upstream.status, upstream.headers.get('content-type') || '', rawPdfText)) {
+        return res.status(502).json({ error: getCloudflareBlockMessage(upstream, 'loading this PDF') });
+      }
       if (isUpstreamUnauthorized(upstream.status, j)) {
         const relogState = await reloginSessionWithStoredCreds(session);
         if (relogState !== 'ok') {
