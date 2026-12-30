@@ -10,10 +10,38 @@ import {
   Lock,
   KeyRound,
   Eye,
-  EyeOff
+  EyeOff,
+  Globe,
+  ShieldAlert,
+  Loader2,
+  Terminal,
+  Power
 } from 'lucide-react';
 import type { Batch, UserSession } from '../types.ts';
 import { APP_ICON } from '../utils/helpers.ts';
+
+const PROXY_STORAGE_KEY = 'l2rstudy_proxy_config';
+
+interface StoredProxyConfig {
+  enabled: boolean;
+  value: string;
+}
+
+interface LoginResultInfo {
+  statusCode: number | string;
+  responseType: 'JSON' | '403 HTML' | 'CORS' | 'Proxy Error' | 'Network';
+  snippet: string;
+  note?: string;
+  routeLabel?: string;
+}
+
+interface ProxyIpInfo {
+  ip: string;
+  country?: string;
+  countryCode?: string;
+  city?: string;
+  mode: 'proxy' | 'direct';
+}
 
 interface LoginModalProps {
   isOpen: boolean;
@@ -29,6 +57,81 @@ interface LoginModalProps {
   onSyncNow: () => Promise<void>;
   onLogout: () => Promise<void>;
   notice?: string | null;
+  apiEndpoint?: string;
+}
+
+function loadProxyConfig(): StoredProxyConfig {
+  try {
+    const raw = localStorage.getItem(PROXY_STORAGE_KEY);
+    if (!raw) return { enabled: false, value: '' };
+    const parsed = JSON.parse(raw) as Partial<StoredProxyConfig>;
+    return {
+      enabled: Boolean(parsed.enabled),
+      value: typeof parsed.value === 'string' ? parsed.value.trim() : ''
+    };
+  } catch {
+    return { enabled: false, value: '' };
+  }
+}
+
+function saveProxyConfig(cfg: StoredProxyConfig): void {
+  try {
+    localStorage.setItem(PROXY_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {}
+}
+
+function normalizeProxyDisplay(input: string): string {
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  const withoutProto = trimmed.replace(/^https?:\/\//i, '').replace(/^[^@]+@/, '').replace(/\/.*$/, '');
+  return withoutProto.length > 26 ? `${withoutProto.slice(0, 23)}...` : withoutProto;
+}
+
+function isValidProxyInput(input: string): boolean {
+  const trimmed = input.trim();
+  if (!trimmed) return false;
+  if (/^[\w.-]+:\d{1,5}$/.test(trimmed)) return true;
+  try {
+    const u = new URL(trimmed);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function detectResponseType(
+  status: number,
+  contentType: string,
+  bodyText: string,
+  proxyActive: boolean,
+  isNetworkErr = false
+): LoginResultInfo['responseType'] {
+  if (isNetworkErr) {
+    return proxyActive ? 'Proxy Error' : 'CORS';
+  }
+  const ct = contentType.toLowerCase();
+  const isHtml =
+    ct.includes('text/html') || /^\s*(<!doctype html|<html)/i.test(bodyText);
+  if (status === 403 && isHtml) return '403 HTML';
+  if (isHtml && /cloudflare|attention required|cf-error/i.test(bodyText)) {
+    return '403 HTML';
+  }
+  if (ct.includes('application/json')) {
+    try {
+      const parsed = JSON.parse(bodyText) as { cloudflareBlocked?: boolean; proxyError?: boolean };
+      if (parsed.proxyError) return 'Proxy Error';
+      if (parsed.cloudflareBlocked) return '403 HTML';
+      return 'JSON';
+    } catch {
+      return 'JSON';
+    }
+  }
+  try {
+    JSON.parse(bodyText);
+    return 'JSON';
+  } catch {
+    return proxyActive ? 'Proxy Error' : status === 403 ? '403 HTML' : 'Network';
+  }
 }
 
 export const LoginModal: React.FC<LoginModalProps> = ({
@@ -40,7 +143,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   onLoginSuccess,
   onSyncNow,
   onLogout,
-  notice = null
+  notice = null,
+  apiEndpoint = '/api/auth/login'
 }) => {
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
@@ -52,6 +156,17 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   const [loggingOut, setLoggingOut] = useState(false);
   const [status, setStatus] = useState<{ type: 'info' | 'success' | 'error'; msg: string } | null>(null);
 
+  const [proxyInput, setProxyInput] = useState<string>(() => loadProxyConfig().value);
+  const [activeProxy, setActiveProxy] = useState<string>(() => loadProxyConfig().value);
+  const [proxyEnabled, setProxyEnabled] = useState<boolean>(() => loadProxyConfig().enabled);
+  const [serverDisplay, setServerDisplay] = useState<string>('');
+  const [serverHasAuth, setServerHasAuth] = useState<boolean>(false);
+  const [proxyBusy, setProxyBusy] = useState<boolean>(false);
+  const [proxySavedHint, setProxySavedHint] = useState<{ ok: boolean; text: string } | null>(null);
+  const [activeIpInfo, setActiveIpInfo] = useState<ProxyIpInfo | null>(null);
+
+  const [resultBox, setResultBox] = useState<LoginResultInfo | null>(null);
+
   useEffect(() => {
     if (isOpen || required) {
       setStatus(!session && notice ? { type: 'error', msg: notice } : null);
@@ -60,7 +175,201 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     }
   }, [isOpen, required, notice, session]);
 
+  // Sync proxy setting with backend on mount/open so switching persists across reloads
+  useEffect(() => {
+    if (!isOpen && !required) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/proxy/config', {
+          credentials: 'same-origin',
+          cache: 'no-store'
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { ok?: boolean; enabled?: boolean; display?: string; hasAuth?: boolean };
+        const local = loadProxyConfig();
+        if (data.display) {
+          setProxyEnabled(Boolean(data.enabled));
+          setServerDisplay(data.display);
+          setServerHasAuth(Boolean(data.hasAuth));
+          setActiveProxy(local.value || data.display);
+          if (!proxyInput) setProxyInput(local.value || data.display);
+        } else if (local.enabled && local.value) {
+          // Restore saved local proxy onto backend automatically
+          await fetch('/api/proxy/config', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest'
+            },
+            body: JSON.stringify({ enabled: true, proxy: local.value })
+          }).catch(() => {});
+        }
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, required]);
+
   if (!isOpen && !required) return null;
+
+  const persistLocalProxy = (enabled: boolean, value: string) => {
+    const clean = value.trim();
+    setProxyEnabled(enabled);
+    setActiveProxy(clean);
+    saveProxyConfig({ enabled, value: clean });
+  };
+
+  const runProxyIpTest = async (enabled: boolean, proxyValue: string) => {
+    try {
+      const res = await fetch('/api/proxy/test', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: JSON.stringify({
+          enabled,
+          ...(enabled && proxyValue ? { proxy: proxyValue } : {})
+        })
+      });
+      const rawText = await res.text().catch(() => '');
+      let data: {
+        ok?: boolean;
+        ip?: string;
+        country?: string;
+        countryCode?: string;
+        city?: string;
+        mode?: 'proxy' | 'direct';
+        proxyDisplay?: string;
+        msg?: string;
+        proxyError?: boolean;
+      } = {};
+      try {
+        data = JSON.parse(rawText) as typeof data;
+      } catch {}
+
+      if (res.ok && data.ok && data.ip) {
+        setActiveIpInfo({
+          ip: data.ip,
+          country: data.country,
+          countryCode: data.countryCode,
+          city: data.city,
+          mode: data.mode || (enabled ? 'proxy' : 'direct')
+        });
+        const loc = [data.city, data.country].filter(Boolean).join(', ');
+        setProxySavedHint({
+          ok: true,
+          text: `Active IP: ${data.ip}${loc ? ` (${loc})` : ''}`
+        });
+        setResultBox({
+          statusCode: res.status,
+          responseType: 'JSON',
+          routeLabel: enabled && data.proxyDisplay ? `Proxy: ${data.proxyDisplay}` : 'Direct',
+          snippet: rawText.slice(0, 300)
+        });
+      } else {
+        setActiveIpInfo(null);
+        setProxySavedHint({
+          ok: false,
+          text: data.msg || 'Proxy check failed. Try another IP:PORT.'
+        });
+        setResultBox({
+          statusCode: res.status,
+          responseType: data.proxyError ? 'Proxy Error' : 'JSON',
+          routeLabel: enabled && proxyValue ? `Proxy: ${normalizeProxyDisplay(proxyValue)}` : 'Direct',
+          snippet: rawText.slice(0, 300) || '(empty response)',
+          note: enabled ? 'If proxy is dead or requires auth, enter another working IP:PORT or http://user:pass@ip:port.' : undefined
+        });
+      }
+    } catch (err: unknown) {
+      setActiveIpInfo(null);
+      setProxySavedHint({ ok: false, text: 'Could not reach server to test proxy.' });
+      setResultBox({
+        statusCode: 'ERR',
+        responseType: enabled ? 'Proxy Error' : 'CORS',
+        routeLabel: enabled && proxyValue ? `Proxy: ${normalizeProxyDisplay(proxyValue)}` : 'Direct',
+        snippet: ((err as Error)?.message || 'Network error').slice(0, 300),
+        note: 'Browser cannot use raw IP:PORT directly — route via backend/relay'
+      });
+    }
+  };
+
+  const applyProxyToServer = async (enabled: boolean, candidate?: string) => {
+    const clean = candidate !== undefined ? candidate.trim() : undefined;
+    const bodyObj: Record<string, unknown> = { enabled };
+    if (clean !== undefined) {
+      // Avoid overwriting server-side authenticated proxy with masked ip:port display
+      const isMaskedDisplay = serverHasAuth && serverDisplay && clean === serverDisplay && !clean.includes('@');
+      if (!isMaskedDisplay) {
+        bodyObj.proxy = clean;
+      }
+    }
+    setProxyBusy(true);
+    setProxySavedHint({ ok: true, text: enabled ? 'Switching proxy & checking IP...' : 'Switching to Direct...' });
+    try {
+      const res = await fetch('/api/proxy/config', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: JSON.stringify(bodyObj)
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        enabled?: boolean;
+        display?: string;
+        hasAuth?: boolean;
+        msg?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setProxySavedHint({ ok: false, text: data.msg || 'Failed to apply proxy.' });
+        return;
+      }
+      setServerDisplay(data.display || '');
+      setServerHasAuth(Boolean(data.hasAuth));
+      const persistedVal = typeof bodyObj.proxy === 'string' ? bodyObj.proxy : activeProxy || data.display || '';
+      persistLocalProxy(Boolean(data.enabled), persistedVal);
+      await runProxyIpTest(Boolean(data.enabled), typeof bodyObj.proxy === 'string' ? bodyObj.proxy : '');
+    } catch {
+      setProxySavedHint({ ok: false, text: 'Network error while updating proxy.' });
+    } finally {
+      setProxyBusy(false);
+    }
+  };
+
+  const handleApplyProxy = () => {
+    const clean = proxyInput.trim();
+    if (!clean) {
+      void applyProxyToServer(false, '');
+      return;
+    }
+    if (!isValidProxyInput(clean)) {
+      setProxySavedHint({ ok: false, text: 'Use IP:PORT or http://ip:port' });
+      return;
+    }
+    void applyProxyToServer(true, clean);
+  };
+
+  const handleToggleProxy = () => {
+    const nextEnabled = !proxyEnabled;
+    const candidate = (proxyInput.trim() || activeProxy).trim();
+    if (nextEnabled && !candidate) {
+      setProxySavedHint({ ok: false, text: 'Enter a proxy first' });
+      return;
+    }
+    if (nextEnabled && !isValidProxyInput(candidate)) {
+      setProxySavedHint({ ok: false, text: 'Use IP:PORT or http://ip:port' });
+      return;
+    }
+    void applyProxyToServer(nextEnabled, candidate);
+  };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -70,31 +379,95 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       return;
     }
 
+    const typedProxy = proxyInput.trim();
+    const proxyValue = typedProxy || activeProxy.trim();
+    const usingProxy = proxyEnabled && Boolean(proxyValue);
+    const isMaskedServerDisplay =
+      usingProxy && serverHasAuth && Boolean(serverDisplay) && proxyValue === serverDisplay && !proxyValue.includes('@');
+
+    if (usingProxy && !isMaskedServerDisplay && !isValidProxyInput(proxyValue)) {
+      setStatus({ type: 'error', msg: 'Invalid proxy format. Use IP:PORT or http://ip:port.' });
+      return;
+    }
+
     setLoggingIn(true);
-    setStatus({ type: 'info', msg: 'Signing in to Vidyagram...' });
+    setResultBox(null);
+    setStatus({
+      type: 'info',
+      msg: usingProxy
+        ? `Signing in via proxy ${normalizeProxyDisplay(proxyValue)}...`
+        : 'Signing in to Vidyagram...'
+    });
+
     try {
-      const res = await fetch('/api/auth/login', {
+      const payload: Record<string, unknown> = {
+        id: trimmedId,
+        loginId: trimmedId,
+        password,
+        proxyEnabled: usingProxy
+      };
+      if (usingProxy && !isMaskedServerDisplay) {
+        payload.proxy = proxyValue;
+        setActiveProxy(proxyValue);
+        saveProxyConfig({ enabled: true, value: proxyValue });
+      }
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest'
+      };
+      if (usingProxy && !isMaskedServerDisplay) {
+        headers['X-Proxy-Config'] = proxyValue;
+      }
+
+      const res = await fetch(apiEndpoint, {
         method: 'POST',
         credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest'
-        },
-        body: JSON.stringify({
-          loginId: trimmedId,
-          password
-        })
+        headers,
+        body: JSON.stringify(payload)
       });
 
-      const data = (await res.json().catch(() => ({}))) as {
+      const contentType = res.headers.get('content-type') || '';
+      const rawText = await res.text().catch(() => '');
+      const snippet = rawText.slice(0, 300) || '(empty response)';
+
+      let data: {
         success?: boolean;
         requiresOtp?: boolean;
         preAuthToken?: string;
+        cloudflareBlocked?: boolean;
+        proxyError?: boolean;
+        proxyUsed?: string;
         msg?: string;
         error?: string;
         session?: UserSession;
         enrolledIds?: string[];
-      };
+        batches?: Batch[];
+      } = {};
+      try {
+        data = JSON.parse(rawText) as typeof data;
+      } catch {}
+
+      const detectedType = detectResponseType(res.status, contentType, rawText, usingProxy, false);
+      const routeLabel = data.proxyUsed
+        ? data.proxyUsed === 'Direct'
+          ? 'Direct'
+          : `Proxy: ${data.proxyUsed}`
+        : usingProxy
+        ? `Proxy: ${normalizeProxyDisplay(proxyValue)}`
+        : 'Direct';
+
+      setResultBox({
+        statusCode: res.status,
+        responseType: data.proxyError ? 'Proxy Error' : detectedType,
+        routeLabel,
+        snippet,
+        note: data.cloudflareBlocked
+          ? usingProxy
+            ? 'This proxy IP was blocked by Cloudflare — switch to another Indian proxy and click Apply Proxy.'
+            : 'This server IP was blocked by Cloudflare — enter a working Indian IP:PORT proxy above and click Apply Proxy.'
+          : undefined
+      });
 
       if (res.status === 503) {
         setStatus({
@@ -115,7 +488,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
       if (!res.ok || !data.success || !data.session) {
         const isServerOrBlock =
-          Boolean((data as { cloudflareBlocked?: boolean }).cloudflareBlocked) ||
+          Boolean(data.cloudflareBlocked) ||
+          Boolean(data.proxyError) ||
           res.status === 502 ||
           res.status === 429 ||
           res.status === 403;
@@ -125,7 +499,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             data.msg ||
             data.error ||
             (isServerOrBlock
-              ? 'Vidyagram blocked this server IP. Run the app locally on an Indian IP (http://localhost:3000) or use an Indian host.'
+              ? 'Request blocked or proxy failed. Try another Indian IP:PORT proxy.'
               : 'Invalid Vidyagram ID or password.')
         });
         return;
@@ -136,16 +510,22 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       onLoginSuccess({
         session: data.session,
         enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : [],
-        batches: Array.isArray((data as { batches?: Batch[] }).batches)
-          ? (data as { batches?: Batch[] }).batches
-          : undefined
+        batches: Array.isArray(data.batches) ? data.batches : undefined
       });
       setStatus({ type: 'success', msg: 'Logged in! Loading your batches...' });
       if (!required) {
         setTimeout(() => onClose(), 350);
       }
-    } catch {
-      setStatus({ type: 'error', msg: 'Network error while connecting to Vidyagram.' });
+    } catch (err: unknown) {
+      const errMsg = (err as Error)?.message || 'Network or CORS error while connecting.';
+      setResultBox({
+        statusCode: 'ERR',
+        responseType: usingProxy ? 'Proxy Error' : 'CORS',
+        routeLabel: usingProxy ? `Proxy: ${normalizeProxyDisplay(proxyValue)}` : 'Direct',
+        snippet: errMsg.slice(0, 300),
+        note: 'Browser cannot use raw IP:PORT directly — route via backend/relay'
+      });
+      setStatus({ type: 'error', msg: 'Network/CORS error while connecting to Vidyagram.' });
     } finally {
       setLoggingIn(false);
     }
@@ -176,12 +556,25 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         })
       });
 
-      const data = (await res.json().catch(() => ({}))) as {
+      const contentType = res.headers.get('content-type') || '';
+      const rawText = await res.text().catch(() => '');
+      let data: {
         success?: boolean;
         msg?: string;
         session?: UserSession;
         enrolledIds?: string[];
-      };
+        batches?: Batch[];
+      } = {};
+      try {
+        data = JSON.parse(rawText) as typeof data;
+      } catch {}
+
+      setResultBox({
+        statusCode: res.status,
+        responseType: detectResponseType(res.status, contentType, rawText, false, false),
+        routeLabel: proxyEnabled && activeProxy ? `Proxy: ${normalizeProxyDisplay(activeProxy)}` : 'Direct',
+        snippet: rawText.slice(0, 300) || '(empty response)'
+      });
 
       if (res.status === 503) {
         setStatus({
@@ -201,15 +594,18 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       onLoginSuccess({
         session: data.session,
         enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : [],
-        batches: Array.isArray((data as { batches?: Batch[] }).batches)
-          ? (data as { batches?: Batch[] }).batches
-          : undefined
+        batches: Array.isArray(data.batches) ? data.batches : undefined
       });
       setStatus({ type: 'success', msg: 'Logged in! Loading your batches...' });
       if (!required) {
         setTimeout(() => onClose(), 350);
       }
-    } catch {
+    } catch (err: unknown) {
+      setResultBox({
+        statusCode: 'ERR',
+        responseType: 'CORS',
+        snippet: ((err as Error)?.message || 'Network error while verifying OTP.').slice(0, 300)
+      });
       setStatus({ type: 'error', msg: 'Network error while verifying OTP.' });
     } finally {
       setLoggingIn(false);
@@ -237,215 +633,356 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       setPassword('');
       setPreAuthToken(null);
       setOtp('');
+      setResultBox(null);
       setStatus({ type: 'info', msg: 'Logged out.' });
     } finally {
       setLoggingOut(false);
     }
   };
 
+  const proxyStatusLabel =
+    proxyEnabled && activeProxy
+      ? `Proxy: ${normalizeProxyDisplay(activeProxy)}`
+      : 'Direct';
+
   const cardContent = (
-    <div className="relative w-full max-w-md bg-[#0d0f15] border border-white/10 rounded-3xl p-6 sm:p-7 shadow-2xl z-10 overflow-hidden">
-      {!required && (
-        <button
-          onClick={onClose}
-          className="absolute top-4 right-4 p-2 text-zinc-400 hover:text-white rounded-full bg-white/5 hover:bg-white/10 transition-colors"
-          aria-label="Close"
-        >
-          <X className="w-5 h-5" />
-        </button>
-      )}
+    <div className="relative w-full max-w-md z-10 space-y-3">
+      {/* Main Neon-Bordered Login Card */}
+      <div className="relative rounded-3xl p-[1px] bg-gradient-to-br from-cyan-400/70 via-blue-500/40 to-fuchsia-500/60 shadow-[0_0_40px_-10px_rgba(34,211,238,0.35),0_0_60px_-20px_rgba(192,132,252,0.3)]">
+        <div className="relative bg-[#090c14] rounded-[23px] p-6 sm:p-7 overflow-hidden">
+          <div className="pointer-events-none absolute -top-24 -right-24 w-48 h-48 rounded-full bg-cyan-500/10 blur-3xl" />
+          <div className="pointer-events-none absolute -bottom-24 -left-24 w-48 h-48 rounded-full bg-fuchsia-500/10 blur-3xl" />
 
-      {required && (
-        <div className="flex items-center gap-2.5 mb-5">
-          <div className="w-9 h-9 rounded-xl overflow-hidden bg-white/10 ring-1 ring-white/15 shrink-0">
-            <img
-              src={APP_ICON}
-              alt="L2R STUDY"
-              className="w-full h-full object-cover"
-              referrerPolicy="no-referrer"
-              onError={(e) => {
-                (e.target as HTMLElement).style.display = 'none';
-              }}
-            />
-          </div>
-          <div>
-            <span className="font-heading font-bold text-base tracking-[0.16em] text-[#f3d18d] uppercase block leading-none">
-              L2R STUDY
-            </span>
-            <span className="text-[10px] text-zinc-400 tracking-wide">
-              Vidyagram Student Portal
-            </span>
-          </div>
-        </div>
-      )}
-
-      <div className="mb-4">
-        <p className="text-[11px] font-bold tracking-[0.18em] uppercase text-blue-400 mb-1">
-          VIDYAGRAM ACCOUNT
-        </p>
-        <h2 className="text-xl font-bold text-white font-heading">
-          {session ? 'Account & Session' : preAuthToken ? 'Verify Login OTP' : 'Sign In to Vidyagram'}
-        </h2>
-        <p className="text-xs text-zinc-400 mt-1">
-          {session
-            ? 'This device stays permanently logged in until you click Logout.'
-            : preAuthToken
-            ? 'Your account requires a one-time verification code to finish signing in.'
-            : 'Enter your Vidyagram ID (mobile or email) and password to unlock your own batches and lectures.'}
-        </p>
-      </div>
-
-      {status && (
-        <div
-          className={`mb-4 px-3.5 py-2.5 rounded-xl text-xs flex items-start gap-2 border ${
-            status.type === 'error'
-              ? 'bg-rose-500/10 text-rose-300 border-rose-500/25'
-              : status.type === 'success'
-              ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
-              : 'bg-blue-500/10 text-blue-300 border-blue-500/25'
-          }`}
-        >
-          {status.type === 'error' ? (
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-          ) : (
-            <CheckCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          {!required && (
+            <button
+              onClick={onClose}
+              className="absolute top-4 right-4 p-2 text-zinc-400 hover:text-white rounded-full bg-white/5 hover:bg-white/10 transition-colors z-10"
+              aria-label="Close"
+            >
+              <X className="w-4 h-4" />
+            </button>
           )}
-          <span className="leading-relaxed">{status.msg}</span>
-        </div>
-      )}
 
-      {session ? (
-        <div className="space-y-4">
-          <div className="bg-[#131620] border border-white/[0.07] rounded-2xl p-4 space-y-2.5 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-zinc-400">Account</span>
-              <span className="text-white font-semibold">{session.firstName || session.loginId}</span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-zinc-400">Vidyagram ID</span>
-              <span className="text-zinc-300 font-mono text-[11px]">{session.userId}</span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-zinc-400">Saved Batches</span>
-              <span className="text-emerald-400 font-semibold">{enrolledCount}</span>
-            </div>
-          </div>
-
-          <div className="flex flex-col sm:flex-row gap-2.5">
-            <button
-              type="button"
-              onClick={handleManualSync}
-              disabled={syncing}
-              className="flex-1 py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] text-xs font-bold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              <span>{syncing ? 'Refreshing...' : 'Refresh My Batches'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleLogoutClick}
-              disabled={loggingOut}
-              className="py-3 px-4 rounded-xl bg-white/5 hover:bg-white/10 text-zinc-200 border border-white/10 text-xs font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>{loggingOut ? 'Logging out...' : 'Logout'}</span>
-            </button>
-          </div>
-        </div>
-      ) : preAuthToken ? (
-        <form onSubmit={handleOtpSubmit} className="space-y-4">
-          <div>
-            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-              Verification OTP
-            </label>
-            <div className="relative">
-              <KeyRound className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                inputMode="numeric"
-                placeholder="Enter 4-digit OTP"
-                value={otp}
-                onChange={(e) => setOtp(e.target.value)}
-                className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+          {/* Brand Header */}
+          <div className="relative flex items-center gap-3 mb-5">
+            <div className="w-10 h-10 rounded-xl overflow-hidden bg-white/10 ring-1 ring-cyan-400/40 shadow-[0_0_16px_rgba(34,211,238,0.25)] shrink-0">
+              <img
+                src={APP_ICON}
+                alt="L2R STUDY"
+                className="w-full h-full object-cover"
+                referrerPolicy="no-referrer"
+                onError={(e) => {
+                  (e.target as HTMLElement).style.display = 'none';
+                }}
               />
             </div>
-          </div>
-
-          <button
-            type="submit"
-            disabled={loggingIn}
-            className="w-full py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-          >
-            <LogIn className="w-4 h-4" />
-            <span>{loggingIn ? 'Verifying...' : 'Verify & Login'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setPreAuthToken(null);
-              setOtp('');
-              setStatus(null);
-            }}
-            className="w-full py-2 text-xs text-zinc-400 hover:text-white transition-colors"
-          >
-            ← Back to ID &amp; Password
-          </button>
-        </form>
-      ) : (
-        <form onSubmit={handleLoginSubmit} className="space-y-4">
-          <div>
-            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-              Vidyagram ID (Mobile or Email)
-            </label>
-            <div className="relative">
-              <User className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                autoComplete="username"
-                placeholder="Enter mobile number or email"
-                value={loginId}
-                onChange={(e) => setLoginId(e.target.value)}
-                className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
-              />
+            <div>
+              <span className="font-heading font-extrabold text-base tracking-[0.18em] text-[#f3d18d] uppercase block leading-none">
+                L2R STUDY
+              </span>
+              <span className="text-[11px] text-cyan-300/80 tracking-wide">
+                Vidyagram Secure Login
+              </span>
             </div>
           </div>
 
-          <div>
-            <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-              Password
-            </label>
-            <div className="relative">
-              <Lock className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <div className="relative mb-4">
+            <h2 className="text-xl font-bold text-white font-heading">
+              {session ? 'Account & Session' : preAuthToken ? 'Verify Login OTP' : 'Sign In to Vidyagram'}
+            </h2>
+            <p className="text-xs text-zinc-400 mt-1">
+              {session
+                ? 'This device stays signed in until you click Logout.'
+                : preAuthToken
+                ? 'Enter the one-time verification code sent to your mobile.'
+                : 'Enter your ID (mobile or email) and password to access your batches.'}
+            </p>
+          </div>
+
+          {status && (
+            <div
+              className={`relative mb-4 px-3.5 py-2.5 rounded-xl text-xs flex items-start gap-2 border ${
+                status.type === 'error'
+                  ? 'bg-rose-500/10 text-rose-300 border-rose-500/35'
+                  : status.type === 'success'
+                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/35'
+                  : 'bg-cyan-500/10 text-cyan-200 border-cyan-500/30'
+              }`}
+            >
+              {status.type === 'error' ? (
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : (
+                <CheckCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
+              <span className="leading-relaxed">{status.msg}</span>
+            </div>
+          )}
+
+          {session ? (
+            <div className="relative space-y-4">
+              <div className="bg-[#111624] border border-cyan-500/20 rounded-2xl p-4 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">Account</span>
+                  <span className="text-white font-semibold">{session.firstName || session.loginId}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">Vidyagram ID</span>
+                  <span className="text-zinc-300 font-mono text-[11px]">{session.userId}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">Saved Batches</span>
+                  <span className="text-emerald-400 font-semibold">{enrolledCount}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">Route</span>
+                  <span className="text-cyan-300 font-mono text-[11px]">{proxyStatusLabel}</span>
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleManualSync}
+                  disabled={syncing}
+                  className="flex-1 py-3 px-4 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 hover:from-cyan-300 hover:to-blue-400 text-[#050811] text-xs font-bold flex items-center justify-center gap-2 transition-all disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                  <span>{syncing ? 'Refreshing...' : 'Refresh My Batches'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleLogoutClick}
+                  disabled={loggingOut}
+                  className="py-3 px-4 rounded-xl bg-white/5 hover:bg-white/10 text-zinc-200 border border-white/10 text-xs font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{loggingOut ? 'Logging out...' : 'Logout'}</span>
+                </button>
+              </div>
+            </div>
+          ) : preAuthToken ? (
+            <form onSubmit={handleOtpSubmit} className="relative space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  Verification OTP
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-cyan-400/70 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="Enter 4-digit OTP"
+                    value={otp}
+                    onChange={(e) => setOtp(e.target.value)}
+                    className="w-full bg-[#101522] border border-cyan-500/25 text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-cyan-400 focus:ring-1 focus:ring-cyan-400/40"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loggingIn}
+                className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 hover:from-cyan-300 hover:to-blue-400 text-[#050811] font-bold text-sm flex items-center justify-center gap-2 transition-all shadow-[0_0_20px_-6px_rgba(34,211,238,0.6)] disabled:opacity-60"
+              >
+                {loggingIn ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}
+                <span>{loggingIn ? 'Verifying...' : 'Verify & Login'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPreAuthToken(null);
+                  setOtp('');
+                  setStatus(null);
+                }}
+                className="w-full py-2 text-xs text-zinc-400 hover:text-cyan-300 transition-colors"
+              >
+                ← Back to ID &amp; Password
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleLoginSubmit} className="relative space-y-3.5">
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  ID / Mobile / Email
+                </label>
+                <div className="relative">
+                  <User className="w-4 h-4 text-cyan-400/70 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    autoComplete="username"
+                    placeholder="Enter mobile number or email"
+                    value={loginId}
+                    onChange={(e) => setLoginId(e.target.value)}
+                    className="w-full bg-[#101522] border border-white/10 text-white text-sm rounded-xl pl-10 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-cyan-400 focus:ring-1 focus:ring-cyan-400/40 transition-colors"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  Password
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-cyan-400/70 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    placeholder="Enter your password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="w-full bg-[#101522] border border-white/10 text-white text-sm rounded-xl pl-10 pr-10 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-cyan-400 focus:ring-1 focus:ring-cyan-400/40 transition-colors"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-cyan-300 transition-colors"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loggingIn || proxyBusy}
+                className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-cyan-400 via-blue-500 to-fuchsia-500 hover:brightness-110 text-[#050811] font-extrabold text-sm flex items-center justify-center gap-2 transition-all shadow-[0_0_24px_-6px_rgba(34,211,238,0.65)] disabled:opacity-60"
+              >
+                {loggingIn ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}
+                <span>{loggingIn ? 'Logging in...' : 'Login'}</span>
+              </button>
+            </form>
+          )}
+
+          {/* Compact Change Proxy Bar inside the same card (works before & after login) */}
+          <div className="relative pt-3.5 mt-4 border-t border-white/[0.08] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
+                <Globe className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Change Proxy</span>
+              </div>
+
+              {/* Active Proxy Status Pill */}
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono border max-w-[210px] truncate ${
+                  proxyEnabled && activeProxy
+                    ? 'bg-cyan-500/15 text-cyan-200 border-cyan-400/40'
+                    : 'bg-white/5 text-zinc-400 border-white/10'
+                }`}
+                title={proxyEnabled && activeProxy ? `Proxy: ${activeProxy}` : 'Direct connection'}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    proxyEnabled && activeProxy ? 'bg-cyan-400 shadow-[0_0_6px_#22d3ee]' : 'bg-zinc-500'
+                  }`}
+                />
+                <span className="truncate">{proxyStatusLabel}</span>
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
               <input
-                type={showPassword ? 'text' : 'password'}
-                autoComplete="current-password"
-                placeholder="Enter your password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full bg-[#131620] border border-white/[0.08] text-white text-sm rounded-xl pl-10 pr-10 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+                type="text"
+                placeholder="IP:PORT or http://user:pass@ip:port"
+                value={proxyInput}
+                onChange={(e) => setProxyInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleApplyProxy();
+                  }
+                }}
+                className="flex-1 min-w-0 bg-[#101522] border border-white/10 text-zinc-100 text-xs font-mono rounded-lg px-2.5 py-2 placeholder:text-zinc-500 focus:outline-none focus:border-cyan-400/70"
               />
               <button
                 type="button"
-                onClick={() => setShowPassword((prev) => !prev)}
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-white transition-colors"
+                onClick={handleApplyProxy}
+                disabled={proxyBusy}
+                className="shrink-0 px-3 py-2 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/35 text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-60 flex items-center gap-1"
               >
-                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                {proxyBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+                <span>Apply Proxy</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleProxy}
+                disabled={proxyBusy}
+                aria-pressed={proxyEnabled}
+                title={proxyEnabled ? 'Turn Proxy OFF (Direct)' : 'Turn Proxy ON'}
+                className={`shrink-0 px-2.5 py-2 rounded-lg border text-[11px] font-bold flex items-center gap-1 transition-colors disabled:opacity-60 ${
+                  proxyEnabled
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40'
+                    : 'bg-white/5 text-zinc-400 border-white/10 hover:text-zinc-200'
+                }`}
+              >
+                <Power className="w-3 h-3" />
+                <span>{proxyEnabled ? 'ON' : 'OFF'}</span>
               </button>
             </div>
-          </div>
 
-          <button
-            type="submit"
-            disabled={loggingIn}
-            className="w-full py-3 px-4 rounded-xl bg-white hover:bg-zinc-100 text-[#07080c] font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-          >
-            <LogIn className="w-4 h-4" />
-            <span>{loggingIn ? 'Signing in...' : 'Login to Vidyagram'}</span>
-          </button>
-        </form>
+            {proxySavedHint && (
+              <p
+                className={`text-[11px] leading-tight flex items-center gap-1.5 ${
+                  proxySavedHint.ok ? 'text-emerald-300' : 'text-amber-300'
+                }`}
+              >
+                <span className="truncate">{proxySavedHint.text}</span>
+              </p>
+            )}
+            {!proxySavedHint && activeIpInfo && (
+              <p className="text-[11px] text-zinc-400 font-mono leading-tight">
+                IP: {activeIpInfo.ip}
+                {activeIpInfo.country ? ` · ${activeIpInfo.country}` : ''}
+              </p>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Compact Response / Result Box directly below the Login Card */}
+      {resultBox && (
+        <div className="rounded-2xl p-[1px] bg-gradient-to-r from-cyan-500/30 via-white/10 to-fuchsia-500/30">
+          <div className="bg-[#090c14] rounded-[15px] p-3.5 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-zinc-300 font-semibold">
+                <Terminal className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Response</span>
+                {resultBox.routeLabel && (
+                  <span className="text-[10px] font-mono text-zinc-500 truncate max-w-[140px]">
+                    ({resultBox.routeLabel})
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span
+                  className={`px-2 py-0.5 rounded-md font-mono text-[10px] font-bold border ${
+                    typeof resultBox.statusCode === 'number' && resultBox.statusCode >= 200 && resultBox.statusCode < 300
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                      : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                  }`}
+                >
+                  {resultBox.statusCode}
+                </span>
+                <span className="px-2 py-0.5 rounded-md font-mono text-[10px] bg-white/5 text-cyan-200 border border-white/10">
+                  {resultBox.responseType}
+                </span>
+              </div>
+            </div>
+
+            <pre className="bg-[#05070c] border border-white/[0.06] rounded-lg p-2.5 text-[10.5px] font-mono text-zinc-300 whitespace-pre-wrap break-all max-h-28 overflow-auto leading-relaxed">
+              {resultBox.snippet}
+            </pre>
+
+            {resultBox.note && (
+              <div className="flex items-start gap-1.5 text-[11px] text-amber-300/95 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-1.5">
+                <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{resultBox.note}</span>
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );
@@ -460,7 +997,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
-      <div className="absolute inset-0" onClick={onClose} />
+      <div className="fixed inset-0" onClick={onClose} />
       {cardContent}
     </div>
   );

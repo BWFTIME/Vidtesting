@@ -6,7 +6,9 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { Readable } from 'stream';
 import type { ReadableStream as WebReadableStream } from 'stream/web';
+import { AsyncLocalStorage } from 'async_hooks';
 import { fileURLToPath } from 'url';
+import { fetch as undiciFetch, ProxyAgent } from 'undici';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -38,7 +40,7 @@ app.use((req, res, next) => {
     res.header('Access-Control-Allow-Credentials', 'true');
     res.header('Vary', 'Origin');
   }
-  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, X-Session-Id, Authorization');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, X-Session-Id, Authorization, X-Proxy-Config');
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   if (req.method === 'OPTIONS') {
     return res.status(204).end();
@@ -48,6 +50,7 @@ app.use((req, res, next) => {
 
 const DATA_DIR = path.join(__dirname, '.data');
 const USER_STORE_FILE = path.join(DATA_DIR, 'user_store.json');
+const PROXY_STORE_FILE = path.join(DATA_DIR, 'proxy_config.json');
 const SECRET_FILE = path.join(DATA_DIR, '.session_secret');
 
 function ensureDataDir() {
@@ -1198,6 +1201,239 @@ function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+const proxyContext = new AsyncLocalStorage<string | undefined>();
+const proxyAgentCache = new Map<string, ProxyAgent>();
+const MAX_CACHED_PROXY_AGENTS = 20;
+
+interface StoredProxyEntry {
+  enabled: boolean;
+  encProxy?: string;
+  updatedAt: string;
+}
+
+function encryptTextBlob(value: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', CRED_ENC_KEY, iv);
+  const enc = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${enc.toString('base64url')}`;
+}
+
+function decryptTextBlob(blob?: string): string {
+  if (!blob) return '';
+  try {
+    const [ivB64, tagB64, dataB64] = blob.split('.');
+    if (!ivB64 || !tagB64 || !dataB64) return '';
+    const decipher = crypto.createDecipheriv('aes-256-gcm', CRED_ENC_KEY, Buffer.from(ivB64, 'base64url'));
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
+    return Buffer.concat([decipher.update(Buffer.from(dataB64, 'base64url')), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+function isBlockedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function validateOutboundHttpUrl(rawUrl: string): URL | null {
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host) return null;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host === '::' ||
+    host === '::1' ||
+    /^f[cd][0-9a-f]{0,2}:/i.test(host) ||
+    /^fe[89ab][0-9a-f]:/i.test(host)
+  ) {
+    return null;
+  }
+  if (host.startsWith('::ffff:')) {
+    const mapped = host.slice('::ffff:'.length);
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(mapped)) {
+      if (isBlockedIpv4(mapped)) return null;
+    } else {
+      return null;
+    }
+  }
+  if (isBlockedIpv4(host)) return null;
+  return parsed;
+}
+
+function normalizeAndValidateProxyUrl(rawInput: string): { url: string; display: string; hasAuth: boolean } | null {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return null;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  const parsed = validateOutboundHttpUrl(withScheme);
+  if (!parsed) return null;
+  const portNum = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+  const hasAuth = Boolean(parsed.username || parsed.password);
+  const display = `${parsed.hostname}:${portNum}`;
+  return { url: parsed.toString(), display, hasAuth };
+}
+
+function getProxyDisplay(proxyUrl?: string): string {
+  if (!proxyUrl) return '';
+  try {
+    const u = new URL(proxyUrl);
+    const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+    return `${u.hostname}:${port}`;
+  } catch {
+    return '';
+  }
+}
+
+function loadProxyStore(): Record<string, StoredProxyEntry> {
+  try {
+    if (fs.existsSync(PROXY_STORE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PROXY_STORE_FILE, 'utf8')) as Record<string, StoredProxyEntry>;
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {}
+  return {};
+}
+
+const proxyStore: Record<string, StoredProxyEntry> = loadProxyStore();
+
+function saveProxyStore() {
+  try {
+    ensureDataDir();
+    const tmp = `${PROXY_STORE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(proxyStore, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, PROXY_STORE_FILE);
+  } catch (err) {
+    console.warn('Could not persist proxy config:', (err as Error).message);
+  }
+}
+
+function getDeviceProxyRecord(deviceId: string): { enabled: boolean; url: string; display: string; hasAuth: boolean } {
+  const entry = deviceId ? proxyStore[deviceId] : undefined;
+  if (!entry) return { enabled: false, url: '', display: '', hasAuth: false };
+  const decrypted = decryptTextBlob(entry.encProxy);
+  if (!decrypted) return { enabled: false, url: '', display: '', hasAuth: false };
+  const validated = normalizeAndValidateProxyUrl(decrypted);
+  if (!validated) return { enabled: false, url: '', display: '', hasAuth: false };
+  return { enabled: Boolean(entry.enabled), url: validated.url, display: validated.display, hasAuth: validated.hasAuth };
+}
+
+function setDeviceProxyRecord(deviceId: string, enabled: boolean, rawProxy?: string): { enabled: boolean; url: string; display: string; hasAuth: boolean } | null {
+  if (!deviceId) return null;
+  if (!enabled && !rawProxy) {
+    const existing = proxyStore[deviceId];
+    if (existing) {
+      existing.enabled = false;
+      existing.updatedAt = new Date().toISOString();
+      saveProxyStore();
+    }
+    return getDeviceProxyRecord(deviceId);
+  }
+  const candidate = rawProxy !== undefined ? rawProxy.trim() : decryptTextBlob(proxyStore[deviceId]?.encProxy);
+  if (!candidate) {
+    delete proxyStore[deviceId];
+    saveProxyStore();
+    return { enabled: false, url: '', display: '', hasAuth: false };
+  }
+  const validated = normalizeAndValidateProxyUrl(candidate);
+  if (!validated) return null;
+  proxyStore[deviceId] = {
+    enabled: Boolean(enabled),
+    encProxy: encryptTextBlob(validated.url),
+    updatedAt: new Date().toISOString()
+  };
+  saveProxyStore();
+  return { enabled: Boolean(enabled), url: validated.url, display: validated.display, hasAuth: validated.hasAuth };
+}
+
+function getCachedProxyAgent(proxyUrl: string): ProxyAgent {
+  const existing = proxyAgentCache.get(proxyUrl);
+  if (existing) {
+    // Refresh LRU order
+    proxyAgentCache.delete(proxyUrl);
+    proxyAgentCache.set(proxyUrl, existing);
+    return existing;
+  }
+  if (proxyAgentCache.size >= MAX_CACHED_PROXY_AGENTS) {
+    const oldestKey = proxyAgentCache.keys().next().value;
+    if (oldestKey) {
+      const oldAgent = proxyAgentCache.get(oldestKey);
+      proxyAgentCache.delete(oldestKey);
+      oldAgent?.close().catch(() => {});
+    }
+  }
+  const agent = new ProxyAgent({
+    uri: proxyUrl,
+    requestTls: { rejectUnauthorized: true },
+    connectTimeout: 10000
+  });
+  proxyAgentCache.set(proxyUrl, agent);
+  return agent;
+}
+
+const ALLOWED_PROXY_HOSTS = new Set<string>([
+  'ipwho.is',
+  'api.ipify.org'
+]);
+for (const base of [VIDYAGRAM_API_BASE, VIDYAGRAM_SITE_URL]) {
+  try {
+    ALLOWED_PROXY_HOSTS.add(new URL(base).hostname.toLowerCase());
+  } catch {}
+}
+
+function isProxyableTarget(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return ALLOWED_PROXY_HOSTS.has(host) || host.endsWith('.vidyagramar.com') || host.endsWith('.vidyagram.online');
+  } catch {
+    return false;
+  }
+}
+
+function formatProxyErrorMessage(err: unknown, proxyDisplay: string): string {
+  const raw = String((err as Error & { cause?: { code?: string; message?: string } })?.cause?.message || (err as Error)?.message || 'Proxy connection failed');
+  const code = String((err as Error & { cause?: { code?: string } })?.cause?.code || '');
+  if (/abort|timeout/i.test(raw) || /TIMEOUT/i.test(code)) {
+    return `Proxy ${proxyDisplay} timed out. Try another active IP:PORT.`;
+  }
+  if (/ECONNREFUSED/i.test(code) || /ECONNREFUSED/i.test(raw)) {
+    return `Proxy ${proxyDisplay} refused the connection. Check IP:PORT or pick a working proxy.`;
+  }
+  if (/407|proxy auth/i.test(raw)) {
+    return `Proxy ${proxyDisplay} requires authentication (use http://user:pass@ip:port).`;
+  }
+  return `Proxy ${proxyDisplay} failed: ${raw}`;
+}
+
+app.use((req, _res, next) => {
+  const cookies = parseCookies(req);
+  const deviceId = String(cookies[DEVICE_COOKIE_NAME] || '').trim();
+  const rec = deviceId ? getDeviceProxyRecord(deviceId) : { enabled: false, url: '' };
+  const activeUrl = rec.enabled && rec.url ? rec.url : undefined;
+  proxyContext.run(activeUrl, () => next());
+});
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit = {},
@@ -1212,6 +1448,16 @@ async function fetchWithTimeout(
     else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
   try {
+    const activeProxyUrl = proxyContext.getStore();
+    if (activeProxyUrl && isProxyableTarget(url)) {
+      const agent = getCachedProxyAgent(activeProxyUrl);
+      const res = await undiciFetch(url, {
+        ...(init as Parameters<typeof undiciFetch>[1]),
+        signal: controller.signal,
+        dispatcher: agent
+      });
+      return res as unknown as globalThis.Response;
+    }
     return await fetch(url, { ...init, signal: controller.signal });
   } finally {
     clearTimeout(timer);
@@ -1406,37 +1652,181 @@ function createUserSession(params: {
 
 const classMetaCache = new Map<string, { title: string; ytUrl: string; directUrl: string; pdfUrl: string }>();
 
+app.get('/api/proxy/config', (req: Request, res: Response) => {
+  const cookies = parseCookies(req);
+  const deviceId = String(cookies[DEVICE_COOKIE_NAME] || '').trim();
+  const rec = deviceId ? getDeviceProxyRecord(deviceId) : { enabled: false, url: '', display: '', hasAuth: false };
+  return res.json({
+    ok: true,
+    enabled: rec.enabled,
+    display: rec.display,
+    hasAuth: rec.hasAuth
+  });
+});
+
+app.post('/api/proxy/config', (req: Request, res: Response) => {
+  if (!isCsrfSafeMutation(req)) return res.status(403).json({ ok: false, msg: 'Cross-origin request blocked.' });
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { enabled?: unknown; proxy?: unknown };
+  const deviceId = getOrCreateDeviceId(req);
+  appendHttpOnlyCookie(res, DEVICE_COOKIE_NAME, deviceId, DEVICE_COOKIE_MAX_AGE_SECS, req);
+
+  const enabled = Boolean(body.enabled);
+  const rawProxy = typeof body.proxy === 'string' ? body.proxy.trim() : undefined;
+
+  if (enabled && rawProxy !== undefined && !rawProxy) {
+    return res.status(400).json({ ok: false, proxyError: true, msg: 'Enter a valid proxy (IP:PORT or http://ip:port).' });
+  }
+  if (rawProxy && !normalizeAndValidateProxyUrl(rawProxy)) {
+    return res.status(400).json({ ok: false, proxyError: true, msg: 'Invalid or blocked proxy address. Use a public IP:PORT or http://ip:port.' });
+  }
+
+  const updated = setDeviceProxyRecord(deviceId, enabled, rawProxy);
+  if (!updated) {
+    return res.status(400).json({ ok: false, proxyError: true, msg: 'Could not save proxy. Use a public IP:PORT or http://ip:port.' });
+  }
+
+  return res.json({
+    ok: true,
+    enabled: updated.enabled,
+    display: updated.display,
+    hasAuth: updated.hasAuth,
+    msg: updated.enabled && updated.display ? `Active proxy switched to ${updated.display}` : 'Switched to Direct connection'
+  });
+});
+
+app.post('/api/proxy/test', async (req: Request, res: Response) => {
+  if (!isCsrfSafeMutation(req)) return res.status(403).json({ ok: false, msg: 'Cross-origin request blocked.' });
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { proxy?: unknown; enabled?: unknown };
+  const deviceId = getOrCreateDeviceId(req);
+  appendHttpOnlyCookie(res, DEVICE_COOKIE_NAME, deviceId, DEVICE_COOKIE_MAX_AGE_SECS, req);
+
+  let targetProxyUrl: string | undefined;
+  if (body.enabled === false) {
+    targetProxyUrl = undefined;
+  } else if (typeof body.proxy === 'string' && body.proxy.trim()) {
+    const validated = normalizeAndValidateProxyUrl(body.proxy.trim());
+    if (!validated) {
+      return res.status(400).json({ ok: false, proxyError: true, msg: 'Invalid or blocked proxy address. Use a public IP:PORT or http://ip:port.' });
+    }
+    targetProxyUrl = validated.url;
+  } else {
+    const saved = getDeviceProxyRecord(deviceId);
+    targetProxyUrl = saved.enabled && saved.url ? saved.url : undefined;
+  }
+
+  const proxyDisplay = getProxyDisplay(targetProxyUrl);
+
+  try {
+    const result = await proxyContext.run(targetProxyUrl, async () => {
+      try {
+        const r = await fetchWithTimeout('https://ipwho.is/', { headers: { Accept: 'application/json' } }, 9000);
+        if (r.ok) {
+          const j = (await r.json().catch(() => null)) as {
+            success?: boolean;
+            ip?: string;
+            country?: string;
+            country_code?: string;
+            city?: string;
+            connection?: { isp?: string };
+          } | null;
+          if (j?.ip) {
+            return {
+              ok: true,
+              ip: j.ip,
+              country: j.country || '',
+              countryCode: j.country_code || '',
+              city: j.city || '',
+              isp: j.connection?.isp || ''
+            };
+          }
+        }
+      } catch (primaryErr) {
+        if (targetProxyUrl) throw primaryErr;
+      }
+      const r2 = await fetchWithTimeout('https://api.ipify.org?format=json', { headers: { Accept: 'application/json' } }, 9000);
+      if (!r2.ok) throw new Error(`IP check returned HTTP ${r2.status}`);
+      const j2 = (await r2.json().catch(() => null)) as { ip?: string } | null;
+      if (!j2?.ip) throw new Error('IP check did not return an IP address');
+      return { ok: true, ip: j2.ip, country: '', countryCode: '', city: '', isp: '' };
+    });
+
+    return res.json({
+      ...result,
+      mode: targetProxyUrl ? 'proxy' : 'direct',
+      proxyDisplay
+    });
+  } catch (err: unknown) {
+    return res.status(502).json({
+      ok: false,
+      proxyError: Boolean(targetProxyUrl),
+      mode: targetProxyUrl ? 'proxy' : 'direct',
+      proxyDisplay,
+      msg: targetProxyUrl
+        ? formatProxyErrorMessage(err, proxyDisplay)
+        : `Direct IP check failed: ${(err as Error)?.message || 'network error'}`
+    });
+  }
+});
+
 app.get('/api/auth/status', (_req: Request, res: Response) => {
   return res.json({ connectedTo: VIDYAGRAM_SITE_URL });
 });
 
 app.post('/api/auth/login', async (req: Request, res: Response) => {
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-  const rawLoginId = String(body.loginId || body.email || body.mobile || body.userId || '').trim();
+  const rawLoginId = String(body.loginId || body.id || body.email || body.mobile || body.userId || '').trim();
   const password = String(body.password || '');
+  const deviceId = getOrCreateDeviceId(req);
+  appendHttpOnlyCookie(res, DEVICE_COOKIE_NAME, deviceId, DEVICE_COOKIE_MAX_AGE_SECS, req);
+
+  // Determine active proxy: explicit request override (and persist for device) > saved device proxy
+  const rawProxyField = typeof body.proxy === 'string' ? body.proxy.trim() : String(req.headers['x-proxy-config'] || '').trim();
+  let effectiveProxyUrl = proxyContext.getStore();
+  if (body.proxyEnabled === false) {
+    setDeviceProxyRecord(deviceId, false);
+    effectiveProxyUrl = undefined;
+  } else if (rawProxyField) {
+    const validated = normalizeAndValidateProxyUrl(rawProxyField);
+    if (!validated) {
+      return res.status(400).json({
+        success: false,
+        proxyError: true,
+        msg: 'Invalid or blocked proxy address. Use a public IP:PORT or http://ip:port.'
+      });
+    }
+    setDeviceProxyRecord(deviceId, true, validated.url);
+    effectiveProxyUrl = validated.url;
+  }
+
+  const proxyDisplay = getProxyDisplay(effectiveProxyUrl);
+  const proxyMeta = effectiveProxyUrl
+    ? { proxyUsed: proxyDisplay, mode: 'proxy' as const }
+    : { proxyUsed: 'Direct', mode: 'direct' as const };
 
   if (!rawLoginId || !password) {
-    return res.status(400).json({ success: false, msg: 'Vidyagram ID and password are required.' });
+    return res.status(400).json({ success: false, msg: 'Vidyagram ID and password are required.', ...proxyMeta });
   }
 
   const digitsOnly = rawLoginId.replace(/\D+/g, '');
   const normalizedId = !rawLoginId.includes('@') && digitsOnly.length === 10 ? digitsOnly : rawLoginId.includes('@') ? rawLoginId.toLowerCase() : rawLoginId;
 
   try {
-    const upstream = await fetchWith503Retry(
-      `${VIDYAGRAM_API_BASE}/users/login`,
-      {
-        method: 'POST',
-        headers: { ...UPSTREAM_HEADERS, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: normalizedId, password, logged_in_via: 'web', customer_id: VIDYAGRAM_CUSTOMER_ID })
-      },
-      { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/login', logTextBody: false }
+    const upstream = await proxyContext.run(effectiveProxyUrl, () =>
+      fetchWith503Retry(
+        `${VIDYAGRAM_API_BASE}/users/login`,
+        {
+          method: 'POST',
+          headers: { ...UPSTREAM_HEADERS, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: normalizedId, password, logged_in_via: 'web', customer_id: VIDYAGRAM_CUSTOMER_ID })
+        },
+        { timeoutMs: 12000, maxRetries: effectiveProxyUrl ? 1 : 3, label: 'vidyagram/login', logTextBody: false }
+      )
     );
 
     if (upstream.status === 503) {
       const retryAfter = upstream.headers.get('retry-after');
       if (retryAfter) res.setHeader('Retry-After', retryAfter);
-      return res.status(503).json({ success: false, msg: 'Vidyagram server returned 503. Please try again.' });
+      return res.status(503).json({ success: false, msg: 'Vidyagram server returned 503. Please try again.', ...proxyMeta });
     }
 
     const rawText = await upstream.text().catch(() => '');
@@ -1459,18 +1849,22 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     if (!json) {
       const ct = upstream.headers.get('content-type') || '';
       if (isCloudflareBlockHtml(upstream.status, ct, rawText)) {
+        const blockMsg = effectiveProxyUrl
+          ? `Cloudflare blocked proxy ${proxyDisplay} (HTTP ${upstream.status}). Switch to another Indian IP:PORT proxy and retry.`
+          : getCloudflareBlockMessage(upstream, 'this login request');
         return res.status(502).json({
           success: false,
           cloudflareBlocked: true,
-          msg: getCloudflareBlockMessage(upstream, 'this login request')
+          msg: blockMsg,
+          ...proxyMeta
         });
       }
-      return res.status(502).json({ success: false, msg: `Unexpected response (${upstream.status}).` });
+      return res.status(502).json({ success: false, msg: `Unexpected response (${upstream.status}).`, ...proxyMeta });
     }
     const innerData = json.data && typeof json.data === 'object' ? json.data : null;
 
     if (innerData?.requiresOtp && innerData?.preAuthToken) {
-      return res.status(200).json({ success: false, requiresOtp: true, preAuthToken: String(innerData.preAuthToken), msg: json.msg || 'Enter OTP.' });
+      return res.status(200).json({ success: false, requiresOtp: true, preAuthToken: String(innerData.preAuthToken), msg: json.msg || 'Enter OTP.', ...proxyMeta });
     }
 
     const stateNum = Number(json.state ?? upstream.status);
@@ -1487,24 +1881,34 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
           cloudflareBlocked: upstream.status === 403 || stateNum === 403,
           msg:
             upstreamMsg ||
-            `Vidyagram blocked or rejected this server IP (HTTP ${upstream.status}). Run locally (http://localhost:3000) on an Indian IP or configure VIDYAGRAM_API_BASE.`
+            (effectiveProxyUrl
+              ? `Vidyagram blocked proxy ${proxyDisplay} (HTTP ${upstream.status}). Try another Indian proxy.`
+              : `Vidyagram blocked or rejected this server IP (HTTP ${upstream.status}). Switch to a working Indian proxy or run locally (http://localhost:3000).`),
+          ...proxyMeta
         });
       }
       return res.status(upstream.status === 401 || stateNum === 401 ? 401 : 400).json({
         success: false,
-        msg: upstreamMsg || 'Invalid Vidyagram ID or password.'
+        msg: upstreamMsg || 'Invalid Vidyagram ID or password.',
+        ...proxyMeta
       });
     }
 
-    const deviceId = getOrCreateDeviceId(req);
     const session = createUserSession({ userData: innerData, loginId: normalizedId, password, deviceId });
-    if (!session) return res.status(502).json({ success: false, msg: 'No auth token returned.' });
+    if (!session) return res.status(502).json({ success: false, msg: 'No auth token returned.', ...proxyMeta });
 
     enrollUserInGlobalCatalog(session.userId);
     setSessionCookies(res, session, req);
-    return res.json({ success: true, session: serializePublicSession(session), enrolledIds: session.enrolledIds, batches: getGlobalBatches() });
+    return res.json({ success: true, session: serializePublicSession(session), enrolledIds: session.enrolledIds, batches: getGlobalBatches(), ...proxyMeta });
   } catch (err: unknown) {
-    return res.status(502).json({ success: false, msg: (err as Error).message || 'Login server error.' });
+    return res.status(502).json({
+      success: false,
+      proxyError: Boolean(effectiveProxyUrl),
+      msg: effectiveProxyUrl
+        ? formatProxyErrorMessage(err, proxyDisplay)
+        : (err as Error).message || 'Login server error.',
+      ...proxyMeta
+    });
   }
 });
 
@@ -3408,56 +3812,6 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
     return res.status(502).json({ success: false, error: (err as Error).message || 'Failed to resolve playback.' });
   }
 });
-
-function isBlockedIpv4(ip: string): boolean {
-  const parts = ip.split('.').map((p) => Number(p));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b] = parts;
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168)
-  );
-}
-
-function validateOutboundHttpUrl(rawUrl: string): URL | null {
-  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (!host) return null;
-  if (
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host === 'metadata.google.internal' ||
-    host === 'metadata' ||
-    host === '::' ||
-    host === '::1' ||
-    /^f[cd][0-9a-f]{0,2}:/i.test(host) ||
-    /^fe[89ab][0-9a-f]:/i.test(host)
-  ) {
-    return null;
-  }
-  if (host.startsWith('::ffff:')) {
-    const mapped = host.slice('::ffff:'.length);
-    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(mapped)) {
-      if (isBlockedIpv4(mapped)) return null;
-    } else {
-      return null;
-    }
-  }
-  if (isBlockedIpv4(host)) return null;
-  return parsed;
-}
 
 app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
   const { session } = resolveSessionDetailsFromReq(req);
