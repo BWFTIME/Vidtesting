@@ -11,9 +11,22 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function parseCliArg(names: string[]): string | undefined {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    for (const name of names) {
+      if (arg === name && args[i + 1]) return args[i + 1];
+      if (arg.startsWith(`${name}=`)) return arg.slice(name.length + 1);
+    }
+  }
+  return undefined;
+}
+
 const app = express();
 app.set('trust proxy', 1);
-const PORT = 3000;
+const PORT = Number(parseCliArg(['--port', '-p']) ?? process.env.PORT) || 8080;
+const HOST = parseCliArg(['--host', '-H']) ?? process.env.HOST ?? '0.0.0.0';
 
 app.use(express.json({ limit: '2mb' }));
 
@@ -2570,6 +2583,7 @@ app.get('/api/tests/package/:packageId/tabs', async (req: Request, res: Response
 });
 
 app.post('/api/tests/package/:packageId/series', async (req: Request, res: Response) => {
+  if (!isCsrfSafeMutation(req)) return res.status(403).json({ error: 'Cross-origin request blocked.' });
   const session = resolveOptionalTestSession(req);
   const packageId = String(req.params.packageId || '').trim();
   if (!packageId) return res.status(400).json({ error: 'packageId is required' });
@@ -2646,6 +2660,7 @@ app.get('/api/tests/live', async (req: Request, res: Response) => {
 });
 
 app.post('/api/tests/live/register', async (req: Request, res: Response) => {
+  if (!isCsrfSafeMutation(req)) return res.status(403).json({ success: false, msg: 'Cross-origin request blocked.' });
   const session = resolveSessionFromReq(req);
   if (!session) return res.status(401).json({ success: false, msg: 'Please sign in first.' });
   const seriesId = String((req.body as Record<string, unknown>)?.seriesId || '').trim();
@@ -2669,6 +2684,7 @@ app.post('/api/tests/live/register', async (req: Request, res: Response) => {
 });
 
 app.post('/api/tests/live/unregister', async (req: Request, res: Response) => {
+  if (!isCsrfSafeMutation(req)) return res.status(403).json({ success: false, msg: 'Cross-origin request blocked.' });
   const session = resolveSessionFromReq(req);
   if (!session) return res.status(401).json({ success: false, msg: 'Please sign in first.' });
   const seriesId = String((req.body as Record<string, unknown>)?.seriesId || '').trim();
@@ -3028,6 +3044,7 @@ app.get('/api/tests/:seriesId/solutions', async (req: Request, res: Response) =>
 });
 
 app.post('/api/tests/:seriesId/submit', async (req: Request, res: Response) => {
+  if (!isCsrfSafeMutation(req)) return res.status(403).json({ error: 'Cross-origin request blocked.' });
   const session = resolveOptionalTestSession(req);
   const seriesId = String(req.params.seriesId || '').trim();
   if (!seriesId) return res.status(400).json({ error: 'seriesId required' });
@@ -3376,13 +3393,64 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
   }
 });
 
+function isBlockedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function validateOutboundHttpUrl(rawUrl: string): URL | null {
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host) return null;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host === '::' ||
+    host === '::1' ||
+    /^f[cd][0-9a-f]{0,2}:/i.test(host) ||
+    /^fe[89ab][0-9a-f]:/i.test(host)
+  ) {
+    return null;
+  }
+  if (host.startsWith('::ffff:')) {
+    const mapped = host.slice('::ffff:'.length);
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(mapped)) {
+      if (isBlockedIpv4(mapped)) return null;
+    } else {
+      return null;
+    }
+  }
+  if (isBlockedIpv4(host)) return null;
+  return parsed;
+}
+
 app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
   const { session } = resolveSessionDetailsFromReq(req);
   if (!session) return res.status(401).json({ sessionExpired: true, error: 'Please sign in first.' });
   await tryRefreshSessionToken(session, false);
 
   const rawUrl = String(req.query.url || '').trim();
-  if (!rawUrl) return res.status(400).json({ error: 'Missing url parameter' });
+  const safeInitialUrl = validateOutboundHttpUrl(rawUrl);
+  if (!safeInitialUrl) return res.status(400).json({ error: 'Invalid or blocked url parameter' });
 
   const batchIdForPdf = String(req.query.batch_id || req.query.course_id || '').trim() || findBatchIdForPdf(rawUrl, session.userId);
   if (batchIdForPdf) {
@@ -3391,11 +3459,11 @@ app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
   }
 
   try {
-    let targetPdfUrl = rawUrl;
+    let targetPdfUrl = safeInitialUrl.toString();
     let fileName = 'vidyagram_notes.pdf';
 
-    if (rawUrl.startsWith(VIDYAGRAM_API_BASE) && rawUrl.endsWith('/access')) {
-      let upstream = await fetchVidyagramWith401Retry(session, rawUrl, (headers) => ({ headers }), { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/pdf_access', logTextBody: false });
+    if (targetPdfUrl.startsWith(VIDYAGRAM_API_BASE) && targetPdfUrl.endsWith('/access')) {
+      let upstream = await fetchVidyagramWith401Retry(session, targetPdfUrl, (headers) => ({ headers }), { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/pdf_access', logTextBody: false });
       if (upstream.status === 503) return res.status(503).json({ error: 'Vidyagram PDF server returned 503.' });
       type PdfAccessJson = { state?: number; msg?: string; message?: string; data?: { url?: string; fileName?: string } };
       const rawPdfText = await upstream.text().catch(() => '');
@@ -3408,20 +3476,23 @@ app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
         if (relogState !== 'ok') {
           return res.status(503).json({ error: 'Vidyagram session is refreshing. Please retry in a moment.' });
         }
-        upstream = await fetchWith503Retry(rawUrl, { headers: buildAuthHeaders(session) }, { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/pdf_access_retry', logTextBody: false });
+        upstream = await fetchWith503Retry(targetPdfUrl, { headers: buildAuthHeaders(session) }, { timeoutMs: 12000, maxRetries: 1, label: 'vidyagram/pdf_access_retry', logTextBody: false });
         j = (await upstream.json().catch(() => null)) as typeof j;
       }
       const resolved = String(j?.data?.url || '').trim();
       if (!upstream.ok || !resolved) return res.status(upstream.status === 403 ? 403 : 404).json({ error: j?.msg || 'PDF not available.' });
-      targetPdfUrl = resolved;
+      const safeResolved = validateOutboundHttpUrl(resolved);
+      if (!safeResolved) return res.status(400).json({ error: 'Blocked PDF target URL.' });
+      targetPdfUrl = safeResolved.toString();
       fileName = j?.data?.fileName || fileName;
     }
 
     const pdfRes = await fetchWith503Retry(targetPdfUrl, { headers: { Referer: `${VIDYAGRAM_SITE_URL}/` } }, { timeoutMs: 25000, maxRetries: 3, label: 'vidyagram/pdf_file', logTextBody: false });
     if (!pdfRes.ok) return res.status(pdfRes.status).json({ error: `Failed to fetch PDF (${pdfRes.status})` });
 
+    const safeFileName = String(fileName || 'vidyagram_notes.pdf').replace(/["\r\n\x00-\x1f\x7f]/g, '').trim() || 'vidyagram_notes.pdf';
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${fileName.replace(/"/g, '')}"`);
+    res.setHeader('Content-Disposition', `inline; filename="${safeFileName}"`);
     return res.end(Buffer.from(await pdfRes.arrayBuffer()));
   } catch (err: unknown) {
     return res.status(502).json({ error: (err as Error).message || 'Failed to load PDF.' });
@@ -3433,7 +3504,8 @@ app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
   if (!session) return res.status(401).send('Please sign in first.');
 
   const rawUrl = String(req.query.url || '').trim();
-  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return res.status(400).send('Valid stream url parameter is required');
+  const safeStreamUrl = validateOutboundHttpUrl(rawUrl);
+  if (!safeStreamUrl) return res.status(400).send('Valid stream url parameter is required');
 
   const batchIdForStream = String(req.query.batch_id || req.query.course_id || '').trim();
   if (batchIdForStream) {
@@ -3499,6 +3571,7 @@ app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
         parentParams?.forEach((val, key) => {
           if (!resolved.searchParams.has(key)) resolved.searchParams.set(key, val);
         });
+        if (!validateOutboundHttpUrl(resolved.toString())) return '';
         const batchParam = batchIdForStream ? `&batch_id=${encodeURIComponent(batchIdForStream)}` : '';
         return `/video?session_id=${encodeURIComponent(session.sessionId)}${batchParam}&url=${encodeURIComponent(resolved.toString())}`;
       };
@@ -3538,27 +3611,8 @@ app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
 
 app.get('/api/img_proxy', async (req: Request, res: Response) => {
   const rawUrl = String(req.query.url || '').trim();
-  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return res.status(400).send('Invalid url');
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return res.status(400).send('Invalid url');
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    parsed.protocol !== 'http:' && parsed.protocol !== 'https:' ||
-    host === 'localhost' ||
-    host === '::1' ||
-    host === '0.0.0.0' ||
-    /^127\./.test(host) ||
-    /^10\./.test(host) ||
-    /^169\.254\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-  ) {
-    return res.status(400).send('Blocked url');
-  }
+  const parsed = validateOutboundHttpUrl(rawUrl);
+  if (!parsed) return res.status(400).send('Blocked or invalid url');
   try {
     const response = await fetchWithTimeout(parsed.toString(), { headers: { Accept: 'image/*,*/*;q=0.8' } }, 10000);
     if (!response.ok) return res.status(response.status).send('Image fetch failed');
@@ -3572,23 +3626,61 @@ app.get('/api/img_proxy', async (req: Request, res: Response) => {
   }
 });
 
+app.get('/healthz', (_req: Request, res: Response) => {
+  res.status(200).json({ ok: true });
+});
+
 async function startServer() {
-  const isDev = process.env.NODE_ENV !== 'production';
+  const isProd = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+  const isDev = !isProd;
   if (isDev) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(__dirname, 'dist');
-    app.use(express.static(distPath));
+    const distIndexPath = path.join(distPath, 'index.html');
+    if (!fs.existsSync(distIndexPath)) {
+      console.error(`Production build missing at ${distIndexPath}. Run "npm run build" before starting.`);
+    }
+    app.use(
+      express.static(distPath, {
+        index: 'index.html',
+        maxAge: '1h',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        }
+      })
+    );
+    app.use('/api', (_req: Request, res: Response) => {
+      res.status(404).json({ error: 'API route not found' });
+    });
     app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (!fs.existsSync(distIndexPath)) {
+        return res.status(503).send('Production build not found. Run "npm run build" first.');
+      }
+      return res.sendFile(distIndexPath);
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`L2R STUDY server running at http://0.0.0.0:${PORT} (Vidyagram: ${VIDYAGRAM_SITE_URL} -> ${VIDYAGRAM_API_BASE})`);
+  const server = app.listen(PORT, HOST, () => {
+    console.log(
+      `L2R STUDY server running in ${isProd ? 'production' : 'development'} mode at http://${HOST}:${PORT} (Vidyagram: ${VIDYAGRAM_SITE_URL} -> ${VIDYAGRAM_API_BASE})`
+    );
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
