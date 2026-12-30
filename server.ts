@@ -25,7 +25,8 @@ function parseCliArg(names: string[]): string | undefined {
 
 const app = express();
 app.set('trust proxy', 1);
-const PORT = Number(parseCliArg(['--port', '-p']) ?? process.env.PORT) || 8080;
+const isProd = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+const PORT = Number(parseCliArg(['--port', '-p']) ?? process.env.PORT) || (isProd ? 8080 : 3000);
 const HOST = parseCliArg(['--host', '-H']) ?? process.env.HOST ?? '0.0.0.0';
 
 app.use(express.json({ limit: '2mb' }));
@@ -1474,9 +1475,24 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
 
     const stateNum = Number(json.state ?? upstream.status);
     if (!upstream.ok || stateNum !== 200 || !innerData) {
+      const upstreamMsg = String(json.msg || json.message || json.error || '').trim();
+      const isBlockedOrServer =
+        upstream.status === 403 ||
+        stateNum === 403 ||
+        upstream.status === 429 ||
+        upstream.status >= 500;
+      if (isBlockedOrServer) {
+        return res.status(upstream.status === 429 ? 429 : 502).json({
+          success: false,
+          cloudflareBlocked: upstream.status === 403 || stateNum === 403,
+          msg:
+            upstreamMsg ||
+            `Vidyagram blocked or rejected this server IP (HTTP ${upstream.status}). Run locally (http://localhost:3000) on an Indian IP or configure VIDYAGRAM_API_BASE.`
+        });
+      }
       return res.status(upstream.status === 401 || stateNum === 401 ? 401 : 400).json({
         success: false,
-        msg: json.msg || json.message || json.error || 'Invalid Vidyagram ID or password.'
+        msg: upstreamMsg || 'Invalid Vidyagram ID or password.'
       });
     }
 
@@ -3631,7 +3647,6 @@ app.get('/healthz', (_req: Request, res: Response) => {
 });
 
 async function startServer() {
-  const isProd = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
   const isDev = !isProd;
   if (isDev) {
     const { createServer: createViteServer } = await import('vite');

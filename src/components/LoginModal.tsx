@@ -114,9 +114,19 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       }
 
       if (!res.ok || !data.success || !data.session) {
+        const isServerOrBlock =
+          Boolean((data as { cloudflareBlocked?: boolean }).cloudflareBlocked) ||
+          res.status === 502 ||
+          res.status === 429 ||
+          res.status === 403;
         setStatus({
           type: 'error',
-          msg: data.msg || data.error || 'Invalid Vidyagram ID or password.'
+          msg:
+            data.msg ||
+            data.error ||
+            (isServerOrBlock
+              ? 'Vidyagram blocked this server IP. Run the app locally on an Indian IP (http://localhost:3000) or use an Indian host.'
+              : 'Invalid Vidyagram ID or password.')
         });
         return;
       }
