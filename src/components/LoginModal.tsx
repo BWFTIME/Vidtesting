@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   X,
   LogIn,
@@ -15,7 +15,8 @@ import {
   ShieldAlert,
   Loader2,
   Terminal,
-  Power
+  Power,
+  ShieldCheck
 } from 'lucide-react';
 import type { Batch, UserSession } from '../types.ts';
 import { APP_ICON } from '../utils/helpers.ts';
@@ -58,6 +59,7 @@ interface LoginModalProps {
   onLogout: () => Promise<void>;
   notice?: string | null;
   apiEndpoint?: string;
+  openAdminModalSignal?: number;
 }
 
 function loadProxyConfig(): StoredProxyConfig {
@@ -97,6 +99,13 @@ function isValidProxyInput(input: string): boolean {
   } catch {
     return false;
   }
+}
+
+function formatCooldown(secs: number): string {
+  const clamped = Math.max(0, Math.floor(secs));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return m > 0 ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`;
 }
 
 function detectResponseType(
@@ -144,7 +153,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   onSyncNow,
   onLogout,
   notice = null,
-  apiEndpoint = '/api/auth/login'
+  apiEndpoint = '/api/auth/login',
+  openAdminModalSignal = 0
 }) => {
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
@@ -156,65 +166,264 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   const [loggingOut, setLoggingOut] = useState(false);
   const [status, setStatus] = useState<{ type: 'info' | 'success' | 'error'; msg: string } | null>(null);
 
-  const [proxyInput, setProxyInput] = useState<string>(() => loadProxyConfig().value);
-  const [activeProxy, setActiveProxy] = useState<string>(() => loadProxyConfig().value);
-  const [proxyEnabled, setProxyEnabled] = useState<boolean>(() => loadProxyConfig().enabled);
+  // Proxy settings state (only populated & rendered after server verification)
+  const [proxyInput, setProxyInput] = useState<string>('');
+  const [activeProxy, setActiveProxy] = useState<string>('');
+  const [proxyEnabled, setProxyEnabled] = useState<boolean>(false);
   const [serverDisplay, setServerDisplay] = useState<string>('');
   const [serverHasAuth, setServerHasAuth] = useState<boolean>(false);
   const [proxyBusy, setProxyBusy] = useState<boolean>(false);
   const [proxySavedHint, setProxySavedHint] = useState<{ ok: boolean; text: string } | null>(null);
   const [activeIpInfo, setActiveIpInfo] = useState<ProxyIpInfo | null>(null);
-
   const [resultBox, setResultBox] = useState<LoginResultInfo | null>(null);
+
+  // Hidden admin verification state
+  const [adminUnlocked, setAdminUnlocked] = useState<boolean>(false);
+  const [adminConfigured, setAdminConfigured] = useState<boolean>(true);
+  const [adminCooldownSecs, setAdminCooldownSecs] = useState<number>(0);
+  const [showAdminModal, setShowAdminModal] = useState<boolean>(false);
+  const [adminId, setAdminId] = useState<string>('');
+  const [adminPassword, setAdminPassword] = useState<string>('');
+  const [showAdminPassword, setShowAdminPassword] = useState<boolean>(false);
+  const [adminBusy, setAdminBusy] = useState<boolean>(false);
+  const [adminError, setAdminError] = useState<string | null>(null);
+
+  const logoClicksRef = useRef<number[]>([]);
+  const lastSignalRef = useRef<number>(openAdminModalSignal);
+
+  const loadProtectedProxyConfig = useCallback(async () => {
+    try {
+      const res = await fetch('/api/proxy/config', {
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      if (res.status === 401) {
+        setAdminUnlocked(false);
+        return;
+      }
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        ok?: boolean;
+        enabled?: boolean;
+        display?: string;
+        hasAuth?: boolean;
+      };
+      const local = loadProxyConfig();
+      setServerDisplay(data.display || '');
+      setServerHasAuth(Boolean(data.hasAuth));
+      if (data.display) {
+        setProxyEnabled(Boolean(data.enabled));
+        setActiveProxy(local.value || data.display);
+        setProxyInput((prev) => prev || local.value || data.display || '');
+      } else {
+        setProxyEnabled(Boolean(data.enabled));
+        if (local.enabled && local.value) {
+          setActiveProxy(local.value);
+          setProxyInput((prev) => prev || local.value);
+        }
+      }
+    } catch {}
+  }, []);
+
+  const fetchAdminStatus = useCallback(async (): Promise<{
+    configured: boolean;
+    cooldownSecs: number;
+  } | null> => {
+    try {
+      const res = await fetch('/api/proxy/admin/status', {
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        ok?: boolean;
+        configured?: boolean;
+        cooldownSecs?: number;
+      };
+      const configured = data.configured !== false;
+      const cooldownSecs = Number(data.cooldownSecs) || 0;
+      setAdminConfigured(configured);
+      setAdminCooldownSecs(cooldownSecs);
+      return { configured, cooldownSecs };
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const resetLocalProxyAdminState = useCallback(() => {
+    setAdminUnlocked(false);
+    setShowAdminModal(false);
+    setAdminPassword('');
+    setShowAdminPassword(false);
+    setAdminError(null);
+    setResultBox(null);
+    setProxyInput('');
+    setActiveProxy('');
+    setProxyEnabled(false);
+    setServerDisplay('');
+    setServerHasAuth(false);
+    setProxySavedHint(null);
+    setActiveIpInfo(null);
+  }, []);
+
+  const handleSafeClose = useCallback(() => {
+    if (adminUnlocked) {
+      fetch('/api/proxy/admin/lock', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        }
+      }).catch(() => {});
+    }
+    resetLocalProxyAdminState();
+    onClose();
+  }, [adminUnlocked, resetLocalProxyAdminState, onClose]);
+
+  const openAdminVerification = useCallback(async () => {
+    setAdminError(null);
+    setAdminPassword('');
+    setShowAdminPassword(false);
+    if (adminUnlocked) {
+      await loadProtectedProxyConfig();
+      return;
+    }
+    // Always open the ID & Password verification modal — never auto-unlock from a prior session cookie
+    await fetchAdminStatus();
+    setShowAdminModal(true);
+  }, [adminUnlocked, fetchAdminStatus, loadProtectedProxyConfig]);
 
   useEffect(() => {
     if (isOpen || required) {
       setStatus(!session && notice ? { type: 'error', msg: notice } : null);
       setPreAuthToken(null);
       setOtp('');
+    } else {
+      resetLocalProxyAdminState();
     }
-  }, [isOpen, required, notice, session]);
+  }, [isOpen, required, notice, session, resetLocalProxyAdminState]);
 
-  // Sync proxy setting with backend on mount/open so switching persists across reloads
+  // Trigger from Navbar triple-click
   useEffect(() => {
-    if (!isOpen && !required) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = await fetch('/api/proxy/config', {
-          credentials: 'same-origin',
-          cache: 'no-store'
-        });
-        if (!res.ok || cancelled) return;
-        const data = (await res.json()) as { ok?: boolean; enabled?: boolean; display?: string; hasAuth?: boolean };
-        const local = loadProxyConfig();
-        if (data.display) {
-          setProxyEnabled(Boolean(data.enabled));
-          setServerDisplay(data.display);
-          setServerHasAuth(Boolean(data.hasAuth));
-          setActiveProxy(local.value || data.display);
-          if (!proxyInput) setProxyInput(local.value || data.display);
-        } else if (local.enabled && local.value) {
-          // Restore saved local proxy onto backend automatically
-          await fetch('/api/proxy/config', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Requested-With': 'XMLHttpRequest'
-            },
-            body: JSON.stringify({ enabled: true, proxy: local.value })
-          }).catch(() => {});
-        }
-      } catch {}
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, required]);
+    if (openAdminModalSignal > 0 && openAdminModalSignal !== lastSignalRef.current) {
+      lastSignalRef.current = openAdminModalSignal;
+      void openAdminVerification();
+    }
+  }, [openAdminModalSignal, openAdminVerification]);
+
+  // Cooldown countdown inside admin modal
+  useEffect(() => {
+    if (adminCooldownSecs <= 0) return;
+    const timer = window.setInterval(() => {
+      setAdminCooldownSecs((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [adminCooldownSecs]);
 
   if (!isOpen && !required) return null;
+
+  const handleHeaderLogoClick = () => {
+    const now = Date.now();
+    const recent = logoClicksRef.current.filter((ts) => now - ts < 3000);
+    recent.push(now);
+    if (recent.length >= 3) {
+      logoClicksRef.current = [];
+      void openAdminVerification();
+      return;
+    }
+    logoClicksRef.current = recent;
+  };
+
+  const handleAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (adminCooldownSecs > 0) return;
+    const trimmedId = adminId.trim();
+    if (!trimmedId || !adminPassword) {
+      setAdminError('Enter both ID and password.');
+      return;
+    }
+
+    setAdminBusy(true);
+    setAdminError(null);
+    const endpoint = adminConfigured ? '/api/proxy/admin/unlock' : '/api/proxy/admin/setup';
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: JSON.stringify({ id: trimmedId, password: adminPassword })
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        unlocked?: boolean;
+        configured?: boolean;
+        needsSetup?: boolean;
+        cooldownSecs?: number;
+        msg?: string;
+      };
+
+      if (res.status === 409 && data.needsSetup) {
+        setAdminConfigured(false);
+        setAdminError('Complete initial setup with your ID and password.');
+        return;
+      }
+
+      if (res.status === 429) {
+        const secs = Number(data.cooldownSecs) || 300;
+        setAdminCooldownSecs(secs);
+        setAdminError(data.msg || `Too many failed attempts. Wait ${formatCooldown(secs)}.`);
+        return;
+      }
+
+      if (!res.ok || !data.ok) {
+        setAdminError(data.msg || 'Invalid credentials.');
+        return;
+      }
+
+      setAdminPassword('');
+      setShowAdminPassword(false);
+      setAdminConfigured(true);
+      setAdminUnlocked(true);
+      setAdminCooldownSecs(0);
+      setShowAdminModal(false);
+      await loadProtectedProxyConfig();
+    } catch {
+      setAdminError('Unable to verify right now. Please try again.');
+    } finally {
+      setAdminBusy(false);
+    }
+  };
+
+  const handleLockProxyPanel = async () => {
+    setProxyBusy(true);
+    try {
+      await fetch('/api/proxy/admin/lock', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        }
+      });
+    } catch {}
+    setAdminUnlocked(false);
+    setShowAdminModal(false);
+    setResultBox(null);
+    setProxyInput('');
+    setActiveProxy('');
+    setProxyEnabled(false);
+    setServerDisplay('');
+    setServerHasAuth(false);
+    setProxySavedHint(null);
+    setActiveIpInfo(null);
+    setAdminPassword('');
+    setAdminError(null);
+    setProxyBusy(false);
+  };
 
   const persistLocalProxy = (enabled: boolean, value: string) => {
     const clean = value.trim();
@@ -237,6 +446,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           ...(enabled && proxyValue ? { proxy: proxyValue } : {})
         })
       });
+      if (res.status === 401) {
+        setAdminUnlocked(false);
+        return;
+      }
       const rawText = await res.text().catch(() => '');
       let data: {
         ok?: boolean;
@@ -283,7 +496,9 @@ export const LoginModal: React.FC<LoginModalProps> = ({
           responseType: data.proxyError ? 'Proxy Error' : 'JSON',
           routeLabel: enabled && proxyValue ? `Proxy: ${normalizeProxyDisplay(proxyValue)}` : 'Direct',
           snippet: rawText.slice(0, 300) || '(empty response)',
-          note: enabled ? 'If proxy is dead or requires auth, enter another working IP:PORT or http://user:pass@ip:port.' : undefined
+          note: enabled
+            ? 'If proxy is dead or requires auth, enter another working IP:PORT or http://user:pass@ip:port.'
+            : undefined
         });
       }
     } catch (err: unknown) {
@@ -321,6 +536,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         },
         body: JSON.stringify(bodyObj)
       });
+      if (res.status === 401) {
+        setAdminUnlocked(false);
+        return;
+      }
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         enabled?: boolean;
@@ -379,9 +598,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       return;
     }
 
-    const typedProxy = proxyInput.trim();
-    const proxyValue = typedProxy || activeProxy.trim();
-    const usingProxy = proxyEnabled && Boolean(proxyValue);
+    // Only allow proxy overrides when the proxy panel is unlocked
+    const typedProxy = adminUnlocked ? proxyInput.trim() : '';
+    const proxyValue = adminUnlocked ? typedProxy || activeProxy.trim() : '';
+    const usingProxy = adminUnlocked && proxyEnabled && Boolean(proxyValue);
     const isMaskedServerDisplay =
       usingProxy && serverHasAuth && Boolean(serverDisplay) && proxyValue === serverDisplay && !proxyValue.includes('@');
 
@@ -403,21 +623,21 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       const payload: Record<string, unknown> = {
         id: trimmedId,
         loginId: trimmedId,
-        password,
-        proxyEnabled: usingProxy
+        password
       };
-      if (usingProxy && !isMaskedServerDisplay) {
-        payload.proxy = proxyValue;
-        setActiveProxy(proxyValue);
-        saveProxyConfig({ enabled: true, value: proxyValue });
-      }
-
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         'X-Requested-With': 'XMLHttpRequest'
       };
-      if (usingProxy && !isMaskedServerDisplay) {
-        headers['X-Proxy-Config'] = proxyValue;
+
+      if (adminUnlocked) {
+        payload.proxyEnabled = usingProxy;
+        if (usingProxy && !isMaskedServerDisplay) {
+          payload.proxy = proxyValue;
+          headers['X-Proxy-Config'] = proxyValue;
+          setActiveProxy(proxyValue);
+          saveProxyConfig({ enabled: true, value: proxyValue });
+        }
       }
 
       const res = await fetch(apiEndpoint, {
@@ -448,31 +668,33 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         data = JSON.parse(rawText) as typeof data;
       } catch {}
 
-      const detectedType = detectResponseType(res.status, contentType, rawText, usingProxy, false);
-      const routeLabel = data.proxyUsed
-        ? data.proxyUsed === 'Direct'
-          ? 'Direct'
-          : `Proxy: ${data.proxyUsed}`
-        : usingProxy
-        ? `Proxy: ${normalizeProxyDisplay(proxyValue)}`
-        : 'Direct';
+      if (adminUnlocked) {
+        const detectedType = detectResponseType(res.status, contentType, rawText, usingProxy, false);
+        const routeLabel = data.proxyUsed
+          ? data.proxyUsed === 'Direct'
+            ? 'Direct'
+            : `Proxy: ${data.proxyUsed}`
+          : usingProxy
+          ? `Proxy: ${normalizeProxyDisplay(proxyValue)}`
+          : 'Direct';
 
-      setResultBox({
-        statusCode: res.status,
-        responseType: data.proxyError ? 'Proxy Error' : detectedType,
-        routeLabel,
-        snippet,
-        note: data.cloudflareBlocked
-          ? usingProxy
-            ? 'This proxy IP was blocked by Cloudflare — switch to another Indian proxy and click Apply Proxy.'
-            : 'This server IP was blocked by Cloudflare — enter a working Indian IP:PORT proxy above and click Apply Proxy.'
-          : undefined
-      });
+        setResultBox({
+          statusCode: res.status,
+          responseType: data.proxyError ? 'Proxy Error' : detectedType,
+          routeLabel,
+          snippet,
+          note: data.cloudflareBlocked
+            ? usingProxy
+              ? 'This proxy IP was blocked by Cloudflare — switch to another Indian proxy and click Apply Proxy.'
+              : 'This server IP was blocked by Cloudflare — enter a working Indian IP:PORT proxy above and click Apply Proxy.'
+            : undefined
+        });
+      }
 
       if (res.status === 503) {
         setStatus({
           type: 'error',
-          msg: data.msg || 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please wait a moment and try again.'
+          msg: data.msg || 'Service is temporarily unavailable. Please wait a moment and try again.'
         });
         return;
       }
@@ -487,21 +709,33 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       }
 
       if (!res.ok || !data.success || !data.session) {
-        const isServerOrBlock =
-          Boolean(data.cloudflareBlocked) ||
-          Boolean(data.proxyError) ||
-          res.status === 502 ||
-          res.status === 429 ||
-          res.status === 403;
-        setStatus({
-          type: 'error',
-          msg:
-            data.msg ||
-            data.error ||
-            (isServerOrBlock
-              ? 'Request blocked or proxy failed. Try another Indian IP:PORT proxy.'
-              : 'Invalid Vidyagram ID or password.')
-        });
+        if (adminUnlocked) {
+          const isServerOrBlock =
+            Boolean(data.cloudflareBlocked) ||
+            Boolean(data.proxyError) ||
+            res.status === 502 ||
+            res.status === 429 ||
+            res.status === 403;
+          setStatus({
+            type: 'error',
+            msg:
+              data.msg ||
+              data.error ||
+              (isServerOrBlock
+                ? 'Request blocked or proxy failed. Try another Indian IP:PORT proxy.'
+                : 'Invalid Vidyagram ID or password.')
+          });
+        } else {
+          setStatus({
+            type: 'error',
+            msg:
+              data.msg ||
+              data.error ||
+              (res.status === 401
+                ? 'Invalid Vidyagram ID or password.'
+                : 'Unable to sign in right now. Please try again.')
+          });
+        }
         return;
       }
 
@@ -517,15 +751,17 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         setTimeout(() => onClose(), 350);
       }
     } catch (err: unknown) {
-      const errMsg = (err as Error)?.message || 'Network or CORS error while connecting.';
-      setResultBox({
-        statusCode: 'ERR',
-        responseType: usingProxy ? 'Proxy Error' : 'CORS',
-        routeLabel: usingProxy ? `Proxy: ${normalizeProxyDisplay(proxyValue)}` : 'Direct',
-        snippet: errMsg.slice(0, 300),
-        note: 'Browser cannot use raw IP:PORT directly — route via backend/relay'
-      });
-      setStatus({ type: 'error', msg: 'Network/CORS error while connecting to Vidyagram.' });
+      if (adminUnlocked) {
+        const errMsg = (err as Error)?.message || 'Network or CORS error while connecting.';
+        setResultBox({
+          statusCode: 'ERR',
+          responseType: usingProxy ? 'Proxy Error' : 'CORS',
+          routeLabel: usingProxy ? `Proxy: ${normalizeProxyDisplay(proxyValue)}` : 'Direct',
+          snippet: errMsg.slice(0, 300),
+          note: 'Browser cannot use raw IP:PORT directly — route via backend/relay'
+        });
+      }
+      setStatus({ type: 'error', msg: 'Unable to connect right now. Please try again.' });
     } finally {
       setLoggingIn(false);
     }
@@ -569,17 +805,19 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         data = JSON.parse(rawText) as typeof data;
       } catch {}
 
-      setResultBox({
-        statusCode: res.status,
-        responseType: detectResponseType(res.status, contentType, rawText, false, false),
-        routeLabel: proxyEnabled && activeProxy ? `Proxy: ${normalizeProxyDisplay(activeProxy)}` : 'Direct',
-        snippet: rawText.slice(0, 300) || '(empty response)'
-      });
+      if (adminUnlocked) {
+        setResultBox({
+          statusCode: res.status,
+          responseType: detectResponseType(res.status, contentType, rawText, false, false),
+          routeLabel: proxyEnabled && activeProxy ? `Proxy: ${normalizeProxyDisplay(activeProxy)}` : 'Direct',
+          snippet: rawText.slice(0, 300) || '(empty response)'
+        });
+      }
 
       if (res.status === 503) {
         setStatus({
           type: 'error',
-          msg: data.msg || 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
+          msg: data.msg || 'Service is temporarily unavailable. Please try again in a moment.'
         });
         return;
       }
@@ -601,12 +839,14 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         setTimeout(() => onClose(), 350);
       }
     } catch (err: unknown) {
-      setResultBox({
-        statusCode: 'ERR',
-        responseType: 'CORS',
-        snippet: ((err as Error)?.message || 'Network error while verifying OTP.').slice(0, 300)
-      });
-      setStatus({ type: 'error', msg: 'Network error while verifying OTP.' });
+      if (adminUnlocked) {
+        setResultBox({
+          statusCode: 'ERR',
+          responseType: 'CORS',
+          snippet: ((err as Error)?.message || 'Network error while verifying OTP.').slice(0, 300)
+        });
+      }
+      setStatus({ type: 'error', msg: 'Unable to verify OTP right now. Please try again.' });
     } finally {
       setLoggingIn(false);
     }
@@ -634,6 +874,17 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       setPreAuthToken(null);
       setOtp('');
       setResultBox(null);
+      setAdminUnlocked(false);
+      setShowAdminModal(false);
+      setAdminPassword('');
+      setAdminError(null);
+      setProxyInput('');
+      setActiveProxy('');
+      setProxyEnabled(false);
+      setServerDisplay('');
+      setServerHasAuth(false);
+      setProxySavedHint(null);
+      setActiveIpInfo(null);
       setStatus({ type: 'info', msg: 'Logged out.' });
     } finally {
       setLoggingOut(false);
@@ -655,7 +906,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
           {!required && (
             <button
-              onClick={onClose}
+              onClick={handleSafeClose}
               className="absolute top-4 right-4 p-2 text-zinc-400 hover:text-white rounded-full bg-white/5 hover:bg-white/10 transition-colors z-10"
               aria-label="Close"
             >
@@ -663,27 +914,33 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             </button>
           )}
 
-          {/* Brand Header */}
-          <div className="relative flex items-center gap-3 mb-5">
-            <div className="w-10 h-10 rounded-xl overflow-hidden bg-white/10 ring-1 ring-cyan-400/40 shadow-[0_0_16px_rgba(34,211,238,0.25)] shrink-0">
-              <img
-                src={APP_ICON}
-                alt="L2R STUDY"
-                className="w-full h-full object-cover"
-                referrerPolicy="no-referrer"
-                onError={(e) => {
-                  (e.target as HTMLElement).style.display = 'none';
-                }}
-              />
-            </div>
-            <div>
-              <span className="font-heading font-extrabold text-base tracking-[0.18em] text-[#f3d18d] uppercase block leading-none">
-                L2R STUDY
-              </span>
-              <span className="text-[11px] text-cyan-300/80 tracking-wide">
-                Vidyagram Secure Login
-              </span>
-            </div>
+          {/* Brand Header (silent 3-click trigger in 3s) */}
+          <div className="relative flex items-center mb-5">
+            <button
+              type="button"
+              onClick={handleHeaderLogoClick}
+              className="flex items-center gap-3 text-left focus:outline-none select-none touch-manipulation"
+            >
+              <div className="w-10 h-10 rounded-xl overflow-hidden bg-white/10 ring-1 ring-cyan-400/40 shadow-[0_0_16px_rgba(34,211,238,0.25)] shrink-0">
+                <img
+                  src={APP_ICON}
+                  alt="L2R STUDY"
+                  className="w-full h-full object-cover pointer-events-none"
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    (e.target as HTMLElement).style.display = 'none';
+                  }}
+                />
+              </div>
+              <div>
+                <span className="font-heading font-extrabold text-base tracking-[0.18em] text-[#f3d18d] uppercase block leading-none">
+                  L2R STUDY
+                </span>
+                <span className="text-[11px] text-cyan-300/80 tracking-wide">
+                  Vidyagram Secure Login
+                </span>
+              </div>
+            </button>
           </div>
 
           <div className="relative mb-4">
@@ -733,10 +990,12 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                   <span className="text-zinc-400">Saved Batches</span>
                   <span className="text-emerald-400 font-semibold">{enrolledCount}</span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Route</span>
-                  <span className="text-cyan-300 font-mono text-[11px]">{proxyStatusLabel}</span>
-                </div>
+                {adminUnlocked && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-zinc-400">Route</span>
+                    <span className="text-cyan-300 font-mono text-[11px]">{proxyStatusLabel}</span>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-col sm:flex-row gap-2.5">
@@ -856,93 +1115,108 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             </form>
           )}
 
-          {/* Compact Change Proxy Bar inside the same card (works before & after login) */}
-          <div className="relative pt-3.5 mt-4 border-t border-white/[0.08] space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
-                <Globe className="w-3.5 h-3.5 text-cyan-400" />
-                <span>Change Proxy</span>
+          {/* Hidden Change Proxy Section — rendered ONLY after server-verified unlock */}
+          {adminUnlocked && (
+            <div className="relative pt-3.5 mt-4 border-t border-white/[0.08] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
+                  <Globe className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Change Proxy</span>
+                </div>
+
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono border max-w-[210px] truncate ${
+                    proxyEnabled && activeProxy
+                      ? 'bg-cyan-500/15 text-cyan-200 border-cyan-400/40'
+                      : 'bg-white/5 text-zinc-400 border-white/10'
+                  }`}
+                  title={proxyEnabled && activeProxy ? `Proxy: ${activeProxy}` : 'Direct connection'}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      proxyEnabled && activeProxy ? 'bg-cyan-400 shadow-[0_0_6px_#22d3ee]' : 'bg-zinc-500'
+                    }`}
+                  />
+                  <span className="truncate">{proxyStatusLabel}</span>
+                </span>
               </div>
 
-              {/* Active Proxy Status Pill */}
-              <span
-                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono border max-w-[210px] truncate ${
-                  proxyEnabled && activeProxy
-                    ? 'bg-cyan-500/15 text-cyan-200 border-cyan-400/40'
-                    : 'bg-white/5 text-zinc-400 border-white/10'
-                }`}
-                title={proxyEnabled && activeProxy ? `Proxy: ${activeProxy}` : 'Direct connection'}
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    proxyEnabled && activeProxy ? 'bg-cyan-400 shadow-[0_0_6px_#22d3ee]' : 'bg-zinc-500'
-                  }`}
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  placeholder="IP:PORT or http://user:pass@ip:port"
+                  value={proxyInput}
+                  onChange={(e) => setProxyInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleApplyProxy();
+                    }
+                  }}
+                  className="flex-1 min-w-0 bg-[#101522] border border-white/10 text-zinc-100 text-xs font-mono rounded-lg px-2.5 py-2 placeholder:text-zinc-500 focus:outline-none focus:border-cyan-400/70"
                 />
-                <span className="truncate">{proxyStatusLabel}</span>
-              </span>
-            </div>
+                <button
+                  type="button"
+                  onClick={handleApplyProxy}
+                  disabled={proxyBusy}
+                  className="shrink-0 px-3 py-2 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/35 text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-60 flex items-center gap-1"
+                >
+                  {proxyBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+                  <span>Apply Proxy</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleProxy}
+                  disabled={proxyBusy}
+                  aria-pressed={proxyEnabled}
+                  title={proxyEnabled ? 'Turn Proxy OFF (Direct)' : 'Turn Proxy ON'}
+                  className={`shrink-0 px-2.5 py-2 rounded-lg border text-[11px] font-bold flex items-center gap-1 transition-colors disabled:opacity-60 ${
+                    proxyEnabled
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40'
+                      : 'bg-white/5 text-zinc-400 border-white/10 hover:text-zinc-200'
+                  }`}
+                >
+                  <Power className="w-3 h-3" />
+                  <span>{proxyEnabled ? 'ON' : 'OFF'}</span>
+                </button>
+              </div>
 
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                placeholder="IP:PORT or http://user:pass@ip:port"
-                value={proxyInput}
-                onChange={(e) => setProxyInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleApplyProxy();
-                  }
-                }}
-                className="flex-1 min-w-0 bg-[#101522] border border-white/10 text-zinc-100 text-xs font-mono rounded-lg px-2.5 py-2 placeholder:text-zinc-500 focus:outline-none focus:border-cyan-400/70"
-              />
-              <button
-                type="button"
-                onClick={handleApplyProxy}
-                disabled={proxyBusy}
-                className="shrink-0 px-3 py-2 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/35 text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-60 flex items-center gap-1"
-              >
-                {proxyBusy && <Loader2 className="w-3 h-3 animate-spin" />}
-                <span>Apply Proxy</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleToggleProxy}
-                disabled={proxyBusy}
-                aria-pressed={proxyEnabled}
-                title={proxyEnabled ? 'Turn Proxy OFF (Direct)' : 'Turn Proxy ON'}
-                className={`shrink-0 px-2.5 py-2 rounded-lg border text-[11px] font-bold flex items-center gap-1 transition-colors disabled:opacity-60 ${
-                  proxyEnabled
-                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40'
-                    : 'bg-white/5 text-zinc-400 border-white/10 hover:text-zinc-200'
-                }`}
-              >
-                <Power className="w-3 h-3" />
-                <span>{proxyEnabled ? 'ON' : 'OFF'}</span>
-              </button>
-            </div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  {proxySavedHint && (
+                    <p
+                      className={`text-[11px] leading-tight truncate ${
+                        proxySavedHint.ok ? 'text-emerald-300' : 'text-amber-300'
+                      }`}
+                    >
+                      {proxySavedHint.text}
+                    </p>
+                  )}
+                  {!proxySavedHint && activeIpInfo && (
+                    <p className="text-[11px] text-zinc-400 font-mono leading-tight truncate">
+                      IP: {activeIpInfo.ip}
+                      {activeIpInfo.country ? ` · ${activeIpInfo.country}` : ''}
+                    </p>
+                  )}
+                </div>
 
-            {proxySavedHint && (
-              <p
-                className={`text-[11px] leading-tight flex items-center gap-1.5 ${
-                  proxySavedHint.ok ? 'text-emerald-300' : 'text-amber-300'
-                }`}
-              >
-                <span className="truncate">{proxySavedHint.text}</span>
-              </p>
-            )}
-            {!proxySavedHint && activeIpInfo && (
-              <p className="text-[11px] text-zinc-400 font-mono leading-tight">
-                IP: {activeIpInfo.ip}
-                {activeIpInfo.country ? ` · ${activeIpInfo.country}` : ''}
-              </p>
-            )}
-          </div>
+                <button
+                  type="button"
+                  onClick={handleLockProxyPanel}
+                  disabled={proxyBusy}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[10.5px] font-semibold flex items-center gap-1 transition-colors disabled:opacity-60"
+                >
+                  <Lock className="w-3 h-3" />
+                  <span>Lock / Hide Proxy</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Compact Response / Result Box directly below the Login Card */}
-      {resultBox && (
+      {/* Compact Response / Result Box — shown ONLY when unlocked */}
+      {adminUnlocked && resultBox && (
         <div className="rounded-2xl p-[1px] bg-gradient-to-r from-cyan-500/30 via-white/10 to-fuchsia-500/30">
           <div className="bg-[#090c14] rounded-[15px] p-3.5 text-xs space-y-2">
             <div className="flex items-center justify-between gap-2">
@@ -987,18 +1261,149 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     </div>
   );
 
+  const adminModalOverlay = showAdminModal ? (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md">
+      <div
+        className="fixed inset-0"
+        onClick={() => {
+          if (!adminBusy) {
+            setShowAdminModal(false);
+            setAdminPassword('');
+            setAdminError(null);
+          }
+        }}
+      />
+      <div className="relative z-10 w-full max-w-sm rounded-3xl p-[1px] bg-gradient-to-br from-cyan-400/60 via-blue-500/35 to-fuchsia-500/50 shadow-[0_0_40px_-10px_rgba(34,211,238,0.35)]">
+        <div className="relative bg-[#090c14] rounded-[23px] p-6">
+          <button
+            type="button"
+            onClick={() => {
+              setShowAdminModal(false);
+              setAdminPassword('');
+              setAdminError(null);
+            }}
+            aria-label="Close verification"
+            className="absolute top-4 right-4 p-1.5 text-zinc-400 hover:text-white rounded-full bg-white/5 hover:bg-white/10 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+
+          <div className="flex items-center gap-2.5 mb-4">
+            <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-400/35 flex items-center justify-center text-cyan-300">
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-white font-heading leading-tight">
+                {adminConfigured ? 'Verification Required' : 'First-Time Setup'}
+              </h3>
+              <p className="text-[11px] text-zinc-400 mt-0.5">
+                {adminConfigured
+                  ? 'Enter your authorized ID and password.'
+                  : 'Create verification ID and password for this server.'}
+              </p>
+            </div>
+          </div>
+
+          {adminError && adminCooldownSecs <= 0 && (
+            <div className="mb-3.5 px-3 py-2 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-300 text-xs flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span className="leading-snug">{adminError}</span>
+            </div>
+          )}
+
+          {adminCooldownSecs > 0 && (
+            <div className="mb-3.5 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs">
+              Locked due to failed attempts. Try again in {formatCooldown(adminCooldownSecs)}.
+            </div>
+          )}
+
+          <form onSubmit={handleAdminSubmit} className="space-y-3">
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1">
+                User ID / Mobile
+              </label>
+              <div className="relative">
+                <User className="w-4 h-4 text-cyan-400/70 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  placeholder="Enter ID or mobile"
+                  value={adminId}
+                  onChange={(e) => setAdminId(e.target.value)}
+                  disabled={adminBusy || adminCooldownSecs > 0}
+                  className="w-full bg-[#101522] border border-white/10 text-white text-sm rounded-xl pl-9 pr-3 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-cyan-400 focus:ring-1 focus:ring-cyan-400/40 disabled:opacity-60"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-zinc-300 mb-1">
+                Password
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-cyan-400/70 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type={showAdminPassword ? 'text' : 'password'}
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  placeholder="Enter password"
+                  value={adminPassword}
+                  onChange={(e) => setAdminPassword(e.target.value)}
+                  disabled={adminBusy || adminCooldownSecs > 0}
+                  className="w-full bg-[#101522] border border-white/10 text-white text-sm rounded-xl pl-9 pr-10 py-2.5 placeholder:text-zinc-500 focus:outline-none focus:border-cyan-400 focus:ring-1 focus:ring-cyan-400/40 disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowAdminPassword((prev) => !prev)}
+                  aria-label={showAdminPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-cyan-300 transition-colors"
+                >
+                  {showAdminPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={adminBusy || adminCooldownSecs > 0}
+              className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 hover:from-cyan-300 hover:to-blue-400 text-[#050811] text-sm font-bold flex items-center justify-center gap-2 transition-all disabled:opacity-60"
+            >
+              {adminBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+              <span>
+                {adminBusy
+                  ? adminConfigured
+                    ? 'Verifying...'
+                    : 'Saving...'
+                  : adminConfigured
+                  ? 'Unlock'
+                  : 'Save & Unlock'}
+              </span>
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   if (required) {
     return (
       <div className="min-h-screen w-full flex items-center justify-center p-4 page-bg">
         {cardContent}
+        {adminModalOverlay}
       </div>
     );
   }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
-      <div className="fixed inset-0" onClick={onClose} />
+      <div className="fixed inset-0" onClick={handleSafeClose} />
       {cardContent}
+      {adminModalOverlay}
     </div>
   );
 };

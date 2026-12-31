@@ -118,6 +118,7 @@ export default function App() {
   const [showTelegramModal, setShowTelegramModal] = useState<boolean>(false);
   const [showAboutModal, setShowAboutModal] = useState<boolean>(false);
   const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
+  const [adminTriggerCount, setAdminTriggerCount] = useState<number>(0);
   const [showTestSeries, setShowTestSeries] = useState<boolean>(false);
   const [activeTest, setActiveTest] = useState<{
     test: CourseTestItem;
@@ -682,6 +683,10 @@ export default function App() {
           isInsideCourse={false}
           session={session}
           onOpenLoginModal={() => setShowLoginModal(true)}
+          onLogoTripleClick={() => {
+            setShowLoginModal(true);
+            setAdminTriggerCount((c) => c + 1);
+          }}
         />
       )}
 
@@ -900,6 +905,7 @@ export default function App() {
         onLoginSuccess={handleLoginSuccess}
         onSyncNow={handleSyncNow}
         onLogout={handleLogout}
+        openAdminModalSignal={adminTriggerCount}
       />
 
       <footer className="w-full border-t border-white/[0.06] bg-[#06070a] py-6 px-3 sm:px-6 lg:px-8 text-zinc-500 text-xs">

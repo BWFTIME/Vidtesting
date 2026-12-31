@@ -51,6 +51,7 @@ app.use((req, res, next) => {
 const DATA_DIR = path.join(__dirname, '.data');
 const USER_STORE_FILE = path.join(DATA_DIR, 'user_store.json');
 const PROXY_STORE_FILE = path.join(DATA_DIR, 'proxy_config.json');
+const PROXY_ADMIN_FILE = path.join(DATA_DIR, '.proxy_admin.json');
 const SECRET_FILE = path.join(DATA_DIR, '.session_secret');
 
 function ensureDataDir() {
@@ -1652,7 +1653,240 @@ function createUserSession(params: {
 
 const classMetaCache = new Map<string, { title: string; ytUrl: string; directUrl: string; pdfUrl: string }>();
 
+const PROXY_ADMIN_COOKIE_NAME = 'l2r_proxy_admin';
+const PROXY_ADMIN_TTL_SECS = 2 * 60 * 60;
+const MAX_PROXY_ADMIN_FAILS = 5;
+const PROXY_ADMIN_COOLDOWN_MS = 5 * 60 * 1000;
+
+interface StoredProxyAdmin {
+  idSalt: string;
+  idHash: string;
+  pwSalt: string;
+  pwHash: string;
+  createdAt: string;
+}
+
+const proxyAdminAttempts = new Map<string, { fails: number; lockedUntil: number }>();
+
+function hashSecretValue(value: string, salt?: string): { salt: string; hash: string } {
+  const actualSalt = salt || crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(value, actualSalt, 32).toString('hex');
+  return { salt: actualSalt, hash };
+}
+
+function safeEqualHexOrText(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function loadStoredProxyAdmin(): StoredProxyAdmin | null {
+  try {
+    if (!fs.existsSync(PROXY_ADMIN_FILE)) return null;
+    const parsed = JSON.parse(fs.readFileSync(PROXY_ADMIN_FILE, 'utf8')) as Partial<StoredProxyAdmin>;
+    if (parsed.idSalt && parsed.idHash && parsed.pwSalt && parsed.pwHash) {
+      return {
+        idSalt: String(parsed.idSalt),
+        idHash: String(parsed.idHash),
+        pwSalt: String(parsed.pwSalt),
+        pwHash: String(parsed.pwHash),
+        createdAt: String(parsed.createdAt || '')
+      };
+    }
+  } catch {}
+  return null;
+}
+
+function getProxyAdminEnvCreds(): { id: string; password: string } | null {
+  const id = String(process.env.PROXY_ADMIN_ID || '').trim();
+  const password = String(process.env.PROXY_ADMIN_PASSWORD || '');
+  if (!id || !password) return null;
+  return { id, password };
+}
+
+function isProxyAdminConfigured(): boolean {
+  return Boolean(getProxyAdminEnvCreds() || loadStoredProxyAdmin());
+}
+
+function verifyProxyAdminCredentials(inputId: string, inputPassword: string): boolean {
+  const id = String(inputId || '').trim();
+  const pw = String(inputPassword || '');
+  if (!id || !pw) return false;
+
+  const envCreds = getProxyAdminEnvCreds();
+  if (envCreds) {
+    const idOk = safeEqualHexOrText(id, envCreds.id);
+    const pwOk = safeEqualHexOrText(pw, envCreds.password);
+    return idOk && pwOk;
+  }
+
+  const stored = loadStoredProxyAdmin();
+  if (!stored) return false;
+  const idCheck = hashSecretValue(id, stored.idSalt).hash;
+  const pwCheck = hashSecretValue(pw, stored.pwSalt).hash;
+  const idOk = safeEqualHexOrText(idCheck, stored.idHash);
+  const pwOk = safeEqualHexOrText(pwCheck, stored.pwHash);
+  return idOk && pwOk;
+}
+
+function signProxyAdminToken(deviceId: string): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = base64UrlEncode(JSON.stringify({ role: 'proxy_admin', did: deviceId, iat: nowSec, exp: nowSec + PROXY_ADMIN_TTL_SECS }));
+  const sig = base64UrlEncode(crypto.createHmac('sha256', SESSION_TOKEN_SECRET).update(`pa.${payload}`).digest());
+  return `${payload}.${sig}`;
+}
+
+function isProxyAdminUnlocked(req: Request): boolean {
+  const cookies = parseCookies(req);
+  const raw = String(cookies[PROXY_ADMIN_COOKIE_NAME] || '').trim();
+  if (!raw) return false;
+  const parts = raw.split('.');
+  if (parts.length !== 2) return false;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return false;
+  const expectedSig = base64UrlEncode(crypto.createHmac('sha256', SESSION_TOKEN_SECRET).update(`pa.${payloadB64}`).digest());
+  if (!safeEqualHexOrText(sigB64, expectedSig)) return false;
+  try {
+    const parsed = JSON.parse(base64UrlDecode(payloadB64)) as { role?: string; did?: string; exp?: number };
+    if (parsed.role !== 'proxy_admin') return false;
+    if (typeof parsed.exp !== 'number' || parsed.exp <= Math.floor(Date.now() / 1000)) return false;
+    const reqDeviceId = String(cookies[DEVICE_COOKIE_NAME] || '').trim();
+    if (parsed.did && reqDeviceId && parsed.did !== reqDeviceId) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getProxyAdminAttemptKey(req: Request): string {
+  const ip = String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim() || 'unknown';
+  const cookies = parseCookies(req);
+  const did = String(cookies[DEVICE_COOKIE_NAME] || '').trim() || 'none';
+  return `${ip}|${did}`;
+}
+
+function getProxyAdminCooldownSecs(key: string): number {
+  const entry = proxyAdminAttempts.get(key);
+  if (!entry) return 0;
+  const remainingMs = entry.lockedUntil - Date.now();
+  if (remainingMs <= 0) {
+    if (entry.lockedUntil > 0) proxyAdminAttempts.delete(key);
+    return 0;
+  }
+  return Math.ceil(remainingMs / 1000);
+}
+
+function recordProxyAdminFailure(key: string): { fails: number; cooldownSecs: number } {
+  const prev = proxyAdminAttempts.get(key) || { fails: 0, lockedUntil: 0 };
+  const nextFails = prev.fails + 1;
+  if (nextFails >= MAX_PROXY_ADMIN_FAILS) {
+    const lockedUntil = Date.now() + PROXY_ADMIN_COOLDOWN_MS;
+    proxyAdminAttempts.set(key, { fails: nextFails, lockedUntil });
+    return { fails: nextFails, cooldownSecs: Math.ceil(PROXY_ADMIN_COOLDOWN_MS / 1000) };
+  }
+  proxyAdminAttempts.set(key, { fails: nextFails, lockedUntil: 0 });
+  return { fails: nextFails, cooldownSecs: 0 };
+}
+
+app.get('/api/proxy/admin/status', (req: Request, res: Response) => {
+  const key = getProxyAdminAttemptKey(req);
+  return res.json({
+    ok: true,
+    unlocked: isProxyAdminUnlocked(req),
+    configured: isProxyAdminConfigured(),
+    cooldownSecs: getProxyAdminCooldownSecs(key)
+  });
+});
+
+app.post('/api/proxy/admin/setup', (req: Request, res: Response) => {
+  if (!isCsrfSafeMutation(req)) return res.status(403).json({ ok: false, msg: 'Request blocked.' });
+  if (isProxyAdminConfigured()) {
+    return res.status(403).json({ ok: false, msg: 'Already configured.' });
+  }
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { id?: unknown; password?: unknown };
+  const id = String(body.id || '').trim();
+  const password = String(body.password || '');
+  if (!id || id.length < 3 || password.length < 6) {
+    return res.status(400).json({ ok: false, msg: 'Enter a valid ID (min 3 chars) and password (min 6 chars).' });
+  }
+
+  try {
+    ensureDataDir();
+    const idHashed = hashSecretValue(id);
+    const pwHashed = hashSecretValue(password);
+    const record: StoredProxyAdmin = {
+      idSalt: idHashed.salt,
+      idHash: idHashed.hash,
+      pwSalt: pwHashed.salt,
+      pwHash: pwHashed.hash,
+      createdAt: new Date().toISOString()
+    };
+    const tmp = `${PROXY_ADMIN_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, PROXY_ADMIN_FILE);
+  } catch {
+    return res.status(500).json({ ok: false, msg: 'Could not save verification settings.' });
+  }
+
+  const deviceId = getOrCreateDeviceId(req);
+  appendHttpOnlyCookie(res, DEVICE_COOKIE_NAME, deviceId, DEVICE_COOKIE_MAX_AGE_SECS, req);
+  appendHttpOnlyCookie(res, PROXY_ADMIN_COOKIE_NAME, signProxyAdminToken(deviceId), PROXY_ADMIN_TTL_SECS, req);
+  return res.json({ ok: true, unlocked: true, configured: true });
+});
+
+app.post('/api/proxy/admin/unlock', (req: Request, res: Response) => {
+  if (!isCsrfSafeMutation(req)) return res.status(403).json({ ok: false, msg: 'Request blocked.' });
+  const key = getProxyAdminAttemptKey(req);
+  const cooldownSecs = getProxyAdminCooldownSecs(key);
+  if (cooldownSecs > 0) {
+    res.setHeader('Retry-After', String(cooldownSecs));
+    return res.status(429).json({
+      ok: false,
+      cooldownSecs,
+      msg: `Too many failed attempts. Try again in ${Math.ceil(cooldownSecs / 60)} min.`
+    });
+  }
+
+  if (!isProxyAdminConfigured()) {
+    return res.status(409).json({ ok: false, needsSetup: true, msg: 'Setup required.' });
+  }
+
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { id?: unknown; password?: unknown };
+  const id = String(body.id || '').trim();
+  const password = String(body.password || '');
+  if (!id || !password) {
+    return res.status(400).json({ ok: false, msg: 'Enter both ID and password.' });
+  }
+
+  if (!verifyProxyAdminCredentials(id, password)) {
+    const failInfo = recordProxyAdminFailure(key);
+    if (failInfo.cooldownSecs > 0) {
+      res.setHeader('Retry-After', String(failInfo.cooldownSecs));
+      return res.status(429).json({
+        ok: false,
+        cooldownSecs: failInfo.cooldownSecs,
+        msg: 'Too many failed attempts. Please wait 5 minutes and try again.'
+      });
+    }
+    return res.status(401).json({ ok: false, msg: 'Invalid credentials.' });
+  }
+
+  proxyAdminAttempts.delete(key);
+  const deviceId = getOrCreateDeviceId(req);
+  appendHttpOnlyCookie(res, DEVICE_COOKIE_NAME, deviceId, DEVICE_COOKIE_MAX_AGE_SECS, req);
+  appendHttpOnlyCookie(res, PROXY_ADMIN_COOKIE_NAME, signProxyAdminToken(deviceId), PROXY_ADMIN_TTL_SECS, req);
+  return res.json({ ok: true, unlocked: true });
+});
+
+app.post('/api/proxy/admin/lock', (req: Request, res: Response) => {
+  if (!isCsrfSafeMutation(req)) return res.status(403).json({ ok: false, msg: 'Request blocked.' });
+  appendHttpOnlyCookie(res, PROXY_ADMIN_COOKIE_NAME, '', 0, req);
+  return res.json({ ok: true, unlocked: false });
+});
+
 app.get('/api/proxy/config', (req: Request, res: Response) => {
+  if (!isProxyAdminUnlocked(req)) return res.status(401).json({ ok: false, msg: 'Unauthorized.' });
   const cookies = parseCookies(req);
   const deviceId = String(cookies[DEVICE_COOKIE_NAME] || '').trim();
   const rec = deviceId ? getDeviceProxyRecord(deviceId) : { enabled: false, url: '', display: '', hasAuth: false };
@@ -1666,6 +1900,7 @@ app.get('/api/proxy/config', (req: Request, res: Response) => {
 
 app.post('/api/proxy/config', (req: Request, res: Response) => {
   if (!isCsrfSafeMutation(req)) return res.status(403).json({ ok: false, msg: 'Cross-origin request blocked.' });
+  if (!isProxyAdminUnlocked(req)) return res.status(401).json({ ok: false, msg: 'Unauthorized.' });
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { enabled?: unknown; proxy?: unknown };
   const deviceId = getOrCreateDeviceId(req);
   appendHttpOnlyCookie(res, DEVICE_COOKIE_NAME, deviceId, DEVICE_COOKIE_MAX_AGE_SECS, req);
@@ -1696,6 +1931,7 @@ app.post('/api/proxy/config', (req: Request, res: Response) => {
 
 app.post('/api/proxy/test', async (req: Request, res: Response) => {
   if (!isCsrfSafeMutation(req)) return res.status(403).json({ ok: false, msg: 'Cross-origin request blocked.' });
+  if (!isProxyAdminUnlocked(req)) return res.status(401).json({ ok: false, msg: 'Unauthorized.' });
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { proxy?: unknown; enabled?: unknown };
   const deviceId = getOrCreateDeviceId(req);
   appendHttpOnlyCookie(res, DEVICE_COOKIE_NAME, deviceId, DEVICE_COOKIE_MAX_AGE_SECS, req);
@@ -1777,31 +2013,36 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   const rawLoginId = String(body.loginId || body.id || body.email || body.mobile || body.userId || '').trim();
   const password = String(body.password || '');
   const deviceId = getOrCreateDeviceId(req);
+  const adminUnlocked = isProxyAdminUnlocked(req);
   appendHttpOnlyCookie(res, DEVICE_COOKIE_NAME, deviceId, DEVICE_COOKIE_MAX_AGE_SECS, req);
 
-  // Determine active proxy: explicit request override (and persist for device) > saved device proxy
-  const rawProxyField = typeof body.proxy === 'string' ? body.proxy.trim() : String(req.headers['x-proxy-config'] || '').trim();
+  // Only verified proxy admins can override or change the active proxy during login
   let effectiveProxyUrl = proxyContext.getStore();
-  if (body.proxyEnabled === false) {
-    setDeviceProxyRecord(deviceId, false);
-    effectiveProxyUrl = undefined;
-  } else if (rawProxyField) {
-    const validated = normalizeAndValidateProxyUrl(rawProxyField);
-    if (!validated) {
-      return res.status(400).json({
-        success: false,
-        proxyError: true,
-        msg: 'Invalid or blocked proxy address. Use a public IP:PORT or http://ip:port.'
-      });
+  if (adminUnlocked) {
+    const rawProxyField = typeof body.proxy === 'string' ? body.proxy.trim() : String(req.headers['x-proxy-config'] || '').trim();
+    if (body.proxyEnabled === false) {
+      setDeviceProxyRecord(deviceId, false);
+      effectiveProxyUrl = undefined;
+    } else if (rawProxyField) {
+      const validated = normalizeAndValidateProxyUrl(rawProxyField);
+      if (!validated) {
+        return res.status(400).json({
+          success: false,
+          proxyError: true,
+          msg: 'Invalid or blocked proxy address. Use a public IP:PORT or http://ip:port.'
+        });
+      }
+      setDeviceProxyRecord(deviceId, true, validated.url);
+      effectiveProxyUrl = validated.url;
     }
-    setDeviceProxyRecord(deviceId, true, validated.url);
-    effectiveProxyUrl = validated.url;
   }
 
   const proxyDisplay = getProxyDisplay(effectiveProxyUrl);
-  const proxyMeta = effectiveProxyUrl
-    ? { proxyUsed: proxyDisplay, mode: 'proxy' as const }
-    : { proxyUsed: 'Direct', mode: 'direct' as const };
+  const proxyMeta = adminUnlocked
+    ? effectiveProxyUrl
+      ? { proxyUsed: proxyDisplay, mode: 'proxy' as const }
+      : { proxyUsed: 'Direct', mode: 'direct' as const }
+    : {};
 
   if (!rawLoginId || !password) {
     return res.status(400).json({ success: false, msg: 'Vidyagram ID and password are required.', ...proxyMeta });
@@ -1849,12 +2090,14 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     if (!json) {
       const ct = upstream.headers.get('content-type') || '';
       if (isCloudflareBlockHtml(upstream.status, ct, rawText)) {
-        const blockMsg = effectiveProxyUrl
-          ? `Cloudflare blocked proxy ${proxyDisplay} (HTTP ${upstream.status}). Switch to another Indian IP:PORT proxy and retry.`
-          : getCloudflareBlockMessage(upstream, 'this login request');
+        const blockMsg = adminUnlocked
+          ? effectiveProxyUrl
+            ? `Connection blocked via ${proxyDisplay} (HTTP ${upstream.status}).`
+            : getCloudflareBlockMessage(upstream, 'this login request')
+          : 'Unable to reach Vidyagram right now. Please try again shortly.';
         return res.status(502).json({
           success: false,
-          cloudflareBlocked: true,
+          ...(adminUnlocked ? { cloudflareBlocked: true } : {}),
           msg: blockMsg,
           ...proxyMeta
         });
@@ -1878,12 +2121,12 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       if (isBlockedOrServer) {
         return res.status(upstream.status === 429 ? 429 : 502).json({
           success: false,
-          cloudflareBlocked: upstream.status === 403 || stateNum === 403,
+          ...(adminUnlocked && (upstream.status === 403 || stateNum === 403) ? { cloudflareBlocked: true } : {}),
           msg:
             upstreamMsg ||
-            (effectiveProxyUrl
-              ? `Vidyagram blocked proxy ${proxyDisplay} (HTTP ${upstream.status}). Try another Indian proxy.`
-              : `Vidyagram blocked or rejected this server IP (HTTP ${upstream.status}). Switch to a working Indian proxy or run locally (http://localhost:3000).`),
+            (adminUnlocked
+              ? `Vidyagram rejected this request (HTTP ${upstream.status}).`
+              : 'Unable to sign in right now. Please try again shortly.'),
           ...proxyMeta
         });
       }
@@ -1903,10 +2146,10 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
   } catch (err: unknown) {
     return res.status(502).json({
       success: false,
-      proxyError: Boolean(effectiveProxyUrl),
-      msg: effectiveProxyUrl
+      ...(adminUnlocked && effectiveProxyUrl ? { proxyError: true } : {}),
+      msg: adminUnlocked && effectiveProxyUrl
         ? formatProxyErrorMessage(err, proxyDisplay)
-        : (err as Error).message || 'Login server error.',
+        : 'Unable to connect to Vidyagram right now. Please try again shortly.',
       ...proxyMeta
     });
   }
@@ -1943,10 +2186,13 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
       }
     })();
     if (!json && isCloudflareBlockHtml(upstream.status, upstream.headers.get('content-type') || '', rawText)) {
+      const adminUnlocked = isProxyAdminUnlocked(req);
       return res.status(502).json({
         success: false,
-        cloudflareBlocked: true,
-        msg: getCloudflareBlockMessage(upstream, 'OTP verification')
+        ...(adminUnlocked ? { cloudflareBlocked: true } : {}),
+        msg: adminUnlocked
+          ? getCloudflareBlockMessage(upstream, 'OTP verification')
+          : 'Unable to verify OTP right now. Please try again later.'
       });
     }
     if (!upstream.ok || !json?.data) return res.status(401).json({ success: false, msg: json?.msg || 'Wrong OTP.' });
@@ -2031,6 +2277,7 @@ app.post('/api/auth/logout', async (req: Request, res: Response) => {
     invalidateSession(session);
   }
   clearSessionCookie(res, req);
+  appendHttpOnlyCookie(res, PROXY_ADMIN_COOKIE_NAME, '', 0, req);
   return res.json({ success: true });
 });
 
